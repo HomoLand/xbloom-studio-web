@@ -366,7 +366,7 @@ export default function Settings() {
         title={t("settings.title")}
         description={t("settings.desc")}
         actions={
-          mode !== "static" ? (
+          mode !== "static" && (config?.pairing_required || session != null) ? (
             <Button variant="secondary" size="sm" onClick={() => void doLogout()}>
               <LogOut className="h-3.5 w-3.5" aria-hidden />
               {t("settings.logout")}
@@ -757,7 +757,7 @@ export default function Settings() {
           </Panel>
         ) : null}
 
-        {mode !== "static" ? (
+        {mode !== "static" && config?.pairing_required ? (
           <Panel
             title={t("settings.pairingTitle")}
             action={
@@ -1129,7 +1129,9 @@ export default function Settings() {
                           ? `${session.client_label || t("settings.unnamedDevice")} | ${shortId(session.session_id, 10)}`
                           : mode === "loopback"
                             ? t("settings.loopbackNoGate")
-                            : "-"
+                            : config && !config.pairing_required
+                              ? t("settings.lanNoGate")
+                              : "-"
                       }
                     />
                     {session?.expires_at != null ? (
@@ -1141,6 +1143,7 @@ export default function Settings() {
                   </dl>
                 </Panel>
 
+                {config?.pairing_required || sessions.length > 0 ? (
                 <Panel
                   title={t("settings.sessionsTitle")}
                   action={
@@ -1202,6 +1205,7 @@ export default function Settings() {
                     </ul>
                   )}
                 </Panel>
+                ) : null}
               </>
             ) : null}
 

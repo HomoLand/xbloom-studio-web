@@ -1153,3 +1153,107 @@ def test_rightmost_xff_used_for_client_ip(
         row = store.get_session(session_id)
         assert row is not None
         assert row.client_ip == "192.168.1.50"
+
+
+def test_config_lan_pairing_required_opt_out() -> None:
+    base_env = {
+        "XBLOOM_WEB_MODE": "lan",
+        "XBLOOM_PUBLIC_ORIGIN": PUBLIC_ORIGIN,
+        "XBLOOM_TRUSTED_PROXIES": f"{TRUSTED_PROXY}/32",
+    }
+    default_cfg = load_web_security_config(environ=base_env)
+    assert default_cfg.pairing_required is True
+
+    open_cfg = load_web_security_config(
+        environ={**base_env, "XBLOOM_LAN_PAIRING_REQUIRED": "0"}
+    )
+    assert open_cfg.is_lan is True
+    assert open_cfg.pairing_required is False
+    assert open_cfg.redacted_dict()["pairing_required"] is False
+
+    with pytest.raises(ValueError, match="XBLOOM_LAN_PAIRING_REQUIRED"):
+        load_web_security_config(
+            environ={**base_env, "XBLOOM_LAN_PAIRING_REQUIRED": "maybe"}
+        )
+
+
+def test_lan_open_mode_enforces_private_lan_and_origin_without_pairing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = load_web_security_config(
+        environ={
+            "XBLOOM_WEB_MODE": "lan",
+            "XBLOOM_LAN_PAIRING_REQUIRED": "0",
+            "XBLOOM_PUBLIC_ORIGIN": PUBLIC_ORIGIN,
+            "XBLOOM_TRUSTED_PROXIES": f"{TRUSTED_PROXY}/32",
+        }
+    )
+
+    with lan_client(monkeypatch, tmp_path, config=cfg) as (client, _, _, _):
+        auth_cfg = client.get("/api/auth/config", headers=_proxy_headers())
+        assert auth_cfg.status_code == 200
+        assert auth_cfg.json()["mode"] == "lan"
+        assert auth_cfg.json()["pairing_required"] is False
+
+        sess = client.get("/api/auth/session", headers=_proxy_headers())
+        assert sess.status_code == 200
+        assert sess.json() == {"authenticated": False, "mode": "lan"}
+
+        sessions = client.get("/api/auth/sessions", headers=_proxy_headers())
+        assert sessions.status_code == 200
+        assert sessions.json() == {"sessions": []}
+
+        # Protected read API works directly from a private LAN IP without pairing.
+        bridge = client.get("/api/device/bridge", headers=_proxy_headers())
+        assert bridge.status_code != 401
+        assert bridge.status_code != 403
+
+        # Same-origin mutating request works without session/CSRF cookies.
+        mut = client.post(
+            "/api/recipes/validate",
+            json={"content": {}},
+            headers={**_proxy_headers(), "Sec-Fetch-Site": "same-origin"},
+        )
+        assert mut.status_code not in (401, 403)
+
+        # CGNAT / Tailscale private client is also allowed.
+        tailscale = client.get(
+            "/api/auth/config",
+            headers=_proxy_headers(client_ip="100.64.1.2"),
+        )
+        assert tailscale.status_code == 200
+
+        # Public-internet or non-private forwarded client is rejected even through trusted proxy.
+        for non_private in ("8.8.8.8", "203.0.113.42"):
+            pub = client.get(
+                "/api/auth/config",
+                headers=_proxy_headers(client_ip=non_private),
+            )
+            assert pub.status_code == 403
+            assert pub.json()["error"]["code"] == "network_denied"
+
+        # Mismatched origin is still rejected.
+        bad_origin = client.post(
+            "/api/recipes/validate",
+            json={"content": {}},
+            headers=_proxy_headers(origin="https://evil.example"),
+        )
+        assert bad_origin.status_code == 403
+        assert bad_origin.json()["error"]["code"] == "origin_denied"
+
+        # Cross-site mutation is rejected even if Origin is omitted.
+        cross_site = client.post(
+            "/api/recipes/validate",
+            json={"content": {}},
+            headers={**_proxy_headers(origin=None), "Sec-Fetch-Site": "cross-site"},
+        )
+        assert cross_site.status_code == 403
+        assert cross_site.json()["error"]["code"] == "origin_denied"
+
+    # Untrusted direct peer is still rejected.
+    with lan_client(
+        monkeypatch, tmp_path, config=cfg, peer=("203.0.113.9", 443)
+    ) as (untrusted, _, _, _):
+        denied = untrusted.get("/api/health", headers=_proxy_headers())
+        assert denied.status_code == 403
+        assert denied.json()["error"]["code"] == "network_denied"

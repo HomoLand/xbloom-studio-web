@@ -121,7 +121,7 @@ def auth_config(request: Request) -> dict[str, Any]:
     cfg = _cfg(request)
     return {
         "mode": cfg.mode,
-        "pairing_required": cfg.is_lan,
+        "pairing_required": cfg.pairing_required,
         "public_origin": cfg.public_origin,
         "session_ttl_s": cfg.session_ttl_s,
         "pairing_ttl_s": cfg.pairing_ttl_s,
@@ -151,7 +151,7 @@ def pairing_new(
     via_proxy = bool(getattr(request.state, "web_via_trusted_proxy", False))
 
     direct_local = is_local_bootstrap_peer(host) and not via_proxy
-    if cfg.is_lan and not direct_local and session is None:
+    if cfg.pairing_required and not direct_local and session is None:
         raise auth_required("pairing creation requires loopback bootstrap or a session")
 
     record = store.create_pairing(
@@ -231,7 +231,7 @@ def current_session(request: Request) -> dict[str, Any]:
     cfg = _cfg(request)
     session = _session(request)
     if session is None:
-        if cfg.is_loopback:
+        if not cfg.pairing_required:
             return {"authenticated": False, "mode": cfg.mode}
         raise auth_required()
     return {
@@ -252,7 +252,7 @@ def list_sessions(request: Request) -> dict[str, Any]:
     cfg = _cfg(request)
     store = _store(request)
     session = _session(request)
-    if cfg.is_lan and session is None:
+    if cfg.pairing_required and session is None:
         raise auth_required()
 
     current_id = session.session_id if session else None
@@ -278,7 +278,7 @@ def revoke_session(session_id: str, request: Request) -> dict[str, Any]:
     cfg = _cfg(request)
     store = _store(request)
     session = _session(request)
-    if cfg.is_lan and session is None:
+    if cfg.pairing_required and session is None:
         raise auth_required()
 
     ok = store.revoke_session(session_id)

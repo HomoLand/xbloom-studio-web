@@ -14,6 +14,7 @@ import pytest
 _DEPLOY_ENV_CLEAR = (
     # Network / auth
     "XBLOOM_WEB_MODE",
+    "XBLOOM_LAN_PAIRING_REQUIRED",
     "XBLOOM_PUBLIC_ORIGIN",
     "XBLOOM_TRUSTED_PROXIES",
     "XBLOOM_WEB_ORIGINS",

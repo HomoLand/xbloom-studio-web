@@ -126,6 +126,23 @@ def _env_int(
     return value
 
 
+def _env_bool(
+    name: str,
+    default: bool,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    raw = _env(name, environ=environ)
+    if raw is None:
+        return default
+    lowered = raw.lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean (0/1/true/false), got {raw!r}")
+
+
 def parse_public_origin(raw: str) -> str:
     """Parse and normalize one exact HTTPS origin.
 
@@ -233,6 +250,42 @@ def is_local_bootstrap_peer(host: str | None) -> bool:
     return is_loopback_host(host) or is_testclient_peer(host)
 
 
+_LAN_CLIENT_NETWORKS_V4 = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),  # RFC 6598 CGNAT / Tailscale
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_LAN_CLIENT_NETWORKS_V6 = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def is_private_lan_ip(host: str | None) -> bool:
+    """True only for explicit private/local LAN client ranges (RFC1918/ULA/CGNAT/loopback)."""
+
+    if not host:
+        return False
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if "%" in h:
+        h = h.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address):
+        return any(addr in net for net in _LAN_CLIENT_NETWORKS_V4)
+    return any(addr in net for net in _LAN_CLIENT_NETWORKS_V6)
+
+
 def ip_in_networks(host: str, networks: tuple[ipaddress._BaseNetwork, ...]) -> bool:  # type: ignore[name-defined]
     try:
         addr = ipaddress.ip_address(host.strip())
@@ -248,6 +301,7 @@ class WebSecurityConfig:
     mode: str = DEFAULT_MODE
     public_origin: str | None = None
     trusted_proxies: tuple[ipaddress._BaseNetwork, ...] = field(default_factory=tuple)  # type: ignore[name-defined]
+    lan_pairing_required: bool = True
     session_ttl_s: int = DEFAULT_SESSION_TTL_S
     pairing_ttl_s: int = DEFAULT_PAIRING_TTL_S
     pairing_rate_limit_max: int = DEFAULT_PAIRING_RATE_LIMIT_MAX
@@ -279,6 +333,10 @@ class WebSecurityConfig:
     @property
     def is_loopback(self) -> bool:
         return self.mode == MODE_LOOPBACK
+
+    @property
+    def pairing_required(self) -> bool:
+        return self.is_lan and self.lan_pairing_required
 
     @property
     def cors_origins(self) -> list[str]:
@@ -319,6 +377,7 @@ class WebSecurityConfig:
     def redacted_dict(self) -> dict[str, object]:
         return {
             "mode": self.mode,
+            "pairing_required": self.pairing_required,
             "public_origin": self.public_origin,
             "trusted_proxies": [str(n) for n in self.trusted_proxies],
             "session_ttl_s": self.session_ttl_s,
@@ -381,6 +440,12 @@ def load_web_security_config(
         environ=env,
     )
 
+    lan_pairing_required = _env_bool(
+        "XBLOOM_LAN_PAIRING_REQUIRED",
+        True,
+        environ=env,
+    )
+
     public_origin: str | None = None
     trusted: tuple[ipaddress._BaseNetwork, ...] = ()  # type: ignore[name-defined]
 
@@ -415,6 +480,7 @@ def load_web_security_config(
         mode=mode,
         public_origin=public_origin,
         trusted_proxies=trusted,
+        lan_pairing_required=lan_pairing_required,
         session_ttl_s=session_ttl,
         pairing_ttl_s=pairing_ttl,
         pairing_rate_limit_max=rate_max,

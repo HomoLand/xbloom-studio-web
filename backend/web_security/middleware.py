@@ -26,6 +26,7 @@ from web_security.config import (
     WebSecurityConfig,
     ip_in_networks,
     is_local_bootstrap_peer,
+    is_private_lan_ip,
     is_testclient_peer,
 )
 from web_security.errors import (
@@ -167,6 +168,16 @@ class WebSecurityMiddleware(BaseHTTPMiddleware):
             self._maybe_bind_session(request)
             return
 
+        # Trusted private LAN mode with pairing explicitly disabled:
+        # still enforces trusted proxy, private client IP, https/host, and origin.
+        if not cfg.pairing_required:
+            if method in _MUTATING_METHODS:
+                sec_fetch_site = (_header(request, "sec-fetch-site") or "").lower()
+                if sec_fetch_site == "cross-site":
+                    raise origin_denied("cross-site mutation rejected")
+            self._maybe_bind_session(request)
+            return
+
         # --- LAN mode ---
         if self._is_public_api(request, path, method, host):
             # Optional session bind (e.g. logout with a still-valid cookie).
@@ -272,6 +283,8 @@ class WebSecurityMiddleware(BaseHTTPMiddleware):
         client_ip = rightmost_forwarded_client(_header(request, "x-forwarded-for"))
         if client_ip is None:
             raise network_denied("missing or invalid X-Forwarded-For from trusted proxy")
+        if not cfg.pairing_required and not is_private_lan_ip(client_ip):
+            raise network_denied("non-private client rejected when LAN pairing is disabled")
 
         request.state.web_via_trusted_proxy = True
         request.state.web_client_ip = client_ip
