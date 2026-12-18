@@ -1,0 +1,226 @@
+name: OCI Image
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      brew_ref:
+        description: "Commit SHA, tag, or branch of HomoLand/xbloom-studio-brew"
+        required: false
+        default: "f5cfeb9c12c955575eb6e84ab071490c79c5d97a"
+        type: string
+
+concurrency:
+  group: oci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DEFAULT_BREW_REF: "f5cfeb9c12c955575eb6e84ab071490c79c5d97a"
+
+jobs:
+  build-oci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout xbloom-studio-web
+        uses: actions/checkout@v4
+        with:
+          path: xbloom-studio-web
+
+      - name: Checkout pinned xbloom-studio-brew
+        uses: actions/checkout@v4
+        with:
+          repository: HomoLand/xbloom-studio-brew
+          ref: ${{ inputs.brew_ref || env.DEFAULT_BREW_REF }}
+          path: xbloom-studio-brew
+
+      - name: Lint OCI shell scripts
+        run: |
+          bash -n xbloom-studio-web/deploy/oci/build-oci-tar.sh
+          bash -n xbloom-studio-web/deploy/oci/deploy-pve-oci.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck xbloom-studio-web/deploy/oci/build-oci-tar.sh xbloom-studio-web/deploy/oci/deploy-pve-oci.sh
+          fi
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: xbloom-studio-web/frontend/pnpm-lock.yaml
+
+      - name: Build frontend/dist
+        working-directory: xbloom-studio-web/frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install wheel build dependency
+        run: python3 -m pip install --upgrade pip setuptools==80.9.0 wheel
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Test and compile xbloom-oci-supervisor
+        run: |
+          mkdir -p dist
+          rustc --edition 2021 --test -D warnings \
+            xbloom-studio-web/deploy/oci/supervisor/src/main.rs \
+            -o "${RUNNER_TEMP}/xbloom-oci-supervisor-tests"
+          "${RUNNER_TEMP}/xbloom-oci-supervisor-tests"
+          rustc --edition 2021 -O -C strip=symbols -D warnings \
+            --target x86_64-unknown-linux-gnu \
+            xbloom-studio-web/deploy/oci/supervisor/src/main.rs \
+            -o dist/xbloom-oci-supervisor
+          file dist/xbloom-oci-supervisor
+
+      - name: Ensure zstd is installed
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+
+      - name: Build PVE 9.1 OCI tarball
+        run: |
+          bash xbloom-studio-web/deploy/oci/build-oci-tar.sh \
+            --web-dir xbloom-studio-web \
+            --brew-dir xbloom-studio-brew \
+            --frontend-dist xbloom-studio-web/frontend/dist \
+            --supervisor-bin dist/xbloom-oci-supervisor \
+            --compression zstd-ultra \
+            --output dist/xbloom-studio-oci.tar
+
+      - name: Validate OCI layout, zstd integrity, and secret hygiene
+        run: |
+          python3 - dist/xbloom-studio-oci.tar <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import posixpath
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+
+          tar_path = pathlib.Path(sys.argv[1])
+          assert tar_path.is_file(), f"missing {tar_path}"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_path = pathlib.Path(tmp)
+              with tarfile.open(tar_path, "r:") as tf:
+                  tf.extractall(tmp_path)
+
+              layout = json.loads((tmp_path / "oci-layout").read_text(encoding="utf-8"))
+              assert layout == {"imageLayoutVersion": "1.0.0"}, f"bad oci-layout: {layout}"
+
+              index = json.loads((tmp_path / "index.json").read_text(encoding="utf-8"))
+              assert index["schemaVersion"] == 2
+              assert index["mediaType"] == "application/vnd.oci.image.index.v1+json"
+              m_desc = index["manifests"][0]
+              assert m_desc["platform"] == {"os": "linux", "architecture": "amd64"}
+
+              def load_blob(desc):
+                  algo, digest = desc["digest"].split(":", 1)
+                  assert algo == "sha256", f"unexpected digest algo: {algo}"
+                  p = tmp_path / "blobs" / "sha256" / digest
+                  raw = p.read_bytes()
+                  assert len(raw) == desc["size"], f"size mismatch for {digest}"
+                  assert hashlib.sha256(raw).hexdigest() == digest, f"digest mismatch for {digest}"
+                  return raw, p
+
+              manifest_raw, _ = load_blob(m_desc)
+              manifest = json.loads(manifest_raw.decode("utf-8"))
+              assert manifest["mediaType"] == "application/vnd.oci.image.manifest.v1+json"
+
+              config_raw, _ = load_blob(manifest["config"])
+              config = json.loads(config_raw.decode("utf-8"))
+              assert config["os"] == "linux"
+              assert config["architecture"] == "amd64"
+              assert config["config"]["Entrypoint"] == ["/opt/xbloom-studio/bin/xbloom-oci-supervisor"]
+              assert config["config"]["StopSignal"] == "SIGTERM"
+
+              layer_desc = manifest["layers"][0]
+              assert layer_desc["mediaType"] == "application/vnd.oci.image.layer.v1.tar+zstd"
+              _, layer_blob = load_blob(layer_desc)
+
+              subprocess.run(["zstd", "-t", str(layer_blob)], check=True)
+              uncompressed = tmp_path / "layer.tar"
+              subprocess.run(["zstd", "-d", str(layer_blob), "-o", str(uncompressed)], check=True)
+              diff_id = "sha256:" + hashlib.sha256(uncompressed.read_bytes()).hexdigest()
+              assert config["rootfs"]["diff_ids"] == [diff_id], "diff_id mismatch"
+
+              forbidden_names = {"design.env", ".env", "bridge.json", "bridge.lock", "id_rsa", "id_ed25519", "state.db", "state.db-wal", "state.db-shm"}
+              forbidden_suffixes = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm")
+              with tarfile.open(uncompressed, "r:") as ltf:
+                  for member in ltf.getmembers():
+                      norm = posixpath.normpath("/" + member.name.lstrip("./"))
+                      base = posixpath.basename(norm)
+                      assert base not in forbidden_names, f"leaked secret/state: {norm}"
+                      assert not base.endswith(forbidden_suffixes), f"leaked db: {norm}"
+                      if norm.startswith("/etc/xbloom-studio/") and norm != "/etc/xbloom-studio":
+                          raise AssertionError(f"unexpected file under /etc/xbloom-studio: {norm}")
+                      if norm.startswith("/var/lib/xbloom-studio/") and norm != "/var/lib/xbloom-studio":
+                          raise AssertionError(f"unexpected file under /var/lib/xbloom-studio: {norm}")
+
+          print("OCI image validation OK")
+          PY
+          sha256sum dist/xbloom-studio-oci.tar > dist/xbloom-studio-oci.tar.sha256
+          cat dist/xbloom-studio-oci.tar.sha256
+
+      - name: Upload OCI image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xbloom-studio-oci
+          path: |
+            dist/xbloom-studio-oci.tar
+            dist/xbloom-studio-oci.tar.sha256
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-oci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download OCI image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xbloom-studio-oci
+          path: dist
+
+      - name: Attach OCI tarball to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              dist/xbloom-studio-oci.tar \
+              dist/xbloom-studio-oci.tar.sha256 \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --generate-notes \
+              dist/xbloom-studio-oci.tar \
+              dist/xbloom-studio-oci.tar.sha256
+          fi
