@@ -13,6 +13,7 @@ import { Link } from "react-router-dom";
 import {
   Beaker,
   ChevronDown,
+  Dices,
   Pause,
   Play,
   RefreshCw,
@@ -884,7 +885,7 @@ export default function Dashboard() {
         </Alert>
       ) : null}
 
-      <div className="mb-5 grid gap-3 sm:grid-cols-2">
+      <div className="mb-5 grid gap-3 sm:grid-cols-3">
         <Link
           to="/design"
           className="rounded-2xl border border-line bg-surface p-4 transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
@@ -907,6 +908,18 @@ export default function Dashboard() {
           </div>
           <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
             {t("dashboard.recipesHint")}
+          </p>
+        </Link>
+        <Link
+          to="/recipes?random=1"
+          className="rounded-2xl border border-line bg-surface p-4 transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+        >
+          <div className="flex items-center gap-2 text-sm font-medium text-ink">
+            <Dices className="h-4 w-4 text-accent-green" aria-hidden />
+            {t("dashboard.random")}
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+            {t("dashboard.randomHint")}
           </p>
         </Link>
       </div>

@@ -7,6 +7,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import {
   Cloud,
   CloudUpload,
+  Dices,
   Download,
   Link2,
   MoreHorizontal,
@@ -24,6 +25,7 @@ import {
   BrewConfirmDialog,
   type BrewTarget,
 } from "../components/BrewConfirmDialog";
+import { RandomRecipeDialog } from "../components/RandomRecipeDialog";
 import { RecipeCard } from "../components/RecipeCard";
 import { SlotProgrammer } from "../components/SlotProgrammer";
 import {
@@ -94,6 +96,7 @@ export default function Recipes() {
   const [latest, setLatest] = useState<RecipeRevision | null>(null);
   const [localEntry, setLocalEntry] = useState<LocalRecipeEntry | null>(null);
   const [brewTarget, setBrewTarget] = useState<BrewTarget | null>(null);
+  const [randomOpen, setRandomOpen] = useState(false);
   const [detailMenuOpen, setDetailMenuOpen] = useState(false);
   const [cloudBusy, setCloudBusy] = useState<string | null>(null);
   const [kindFilter, setKindFilter] = useState<"all" | "coffee" | "tea">("all");
@@ -102,6 +105,8 @@ export default function Recipes() {
   const fileRef = useRef<HTMLInputElement>(null);
   const hostRecipes = useRef(new Map<string, RecipeRecord>());
   const activeSelectedRef = useRef<string | null>(null);
+  const cloudBusyRef = useRef<string | null>(null);
+  cloudBusyRef.current = cloudBusy;
 
   const loadList = useCallback(async () => {
     setError(null);
@@ -127,6 +132,7 @@ export default function Recipes() {
 
   const openDetail = useCallback(
     (recipeId: string, opts?: { quietMissing?: boolean }) => {
+      setRandomOpen(false);
       activeSelectedRef.current = recipeId;
       setSelectedId(recipeId);
       const remote = hostRecipes.current.get(recipeId);
@@ -163,9 +169,34 @@ export default function Recipes() {
   }, [loadList]);
 
   useEffect(() => {
+    if (loading) return;
     const sel = searchParams.get("selected");
-    if (sel && !loading) openDetail(sel);
-  }, [searchParams, openDetail, loading]);
+    if (sel) {
+      setRandomOpen(false);
+      openDetail(sel);
+      if (searchParams.has("random")) {
+        const next = new URLSearchParams(searchParams);
+        next.delete("random");
+        setSearchParams(next, { replace: true });
+      }
+      return;
+    }
+    if (searchParams.get("random") === "1") {
+      const next = new URLSearchParams(searchParams);
+      next.delete("random");
+      setSearchParams(next, { replace: true });
+      if (recipes.length > 0 && cloudBusyRef.current == null) {
+        activeSelectedRef.current = null;
+        setSelectedId(null);
+        setDetail(null);
+        setLatest(null);
+        setLocalEntry(null);
+        setDetailMenuOpen(false);
+        setBrewTarget(null);
+        setRandomOpen(true);
+      }
+    }
+  }, [searchParams, loading, openDetail, setSearchParams, recipes.length]);
 
   const content: RecipeContent | null = latest?.content ?? null;
   const closeDetail = () => {
@@ -176,6 +207,11 @@ export default function Recipes() {
     setLocalEntry(null);
     setDetailMenuOpen(false);
     if (searchParams.has("selected")) setSearchParams({}, { replace: true });
+  };
+  const openRandom = () => {
+    closeDetail();
+    setBrewTarget(null);
+    setRandomOpen(true);
   };
   const canBrewContent =
     content != null &&
@@ -599,6 +635,16 @@ export default function Recipes() {
         description={t("recipes.desc")}
         actions={
           <div className="flex flex-wrap items-center gap-1">
+            <Button
+              size="sm"
+              variant="brand"
+              data-testid="recipes-random-btn"
+              disabled={loading || cloudBusy != null || recipes.length === 0}
+              onClick={openRandom}
+            >
+              <Dices className="h-3.5 w-3.5" aria-hidden />
+              {t("recipes.random")}
+            </Button>
             <Link
               to="/recipes/edit"
               className="inline-flex h-8 items-center gap-1.5 rounded-full bg-ink px-3 text-xs font-medium text-paper hover:bg-white/90"
@@ -986,6 +1032,28 @@ export default function Recipes() {
       </div>
 
       <SlotProgrammer recipes={recipes} />
+
+      <RandomRecipeDialog
+        open={randomOpen}
+        recipes={recipes}
+        initialMode={kindFilter}
+        initialQuery={query}
+        renderBadge={(r) => renderBadges(r, getLocalRecipe(r.recipe_id))}
+        onClose={() => setRandomOpen(false)}
+        onBrew={(recipe, content) => {
+          setRandomOpen(false);
+          if (!recipe.latest_revision) return;
+          setBrewTarget({
+            recipeRevisionId: recipe.latest_revision.revision_id,
+            content,
+            recipeName: recipe.name,
+          });
+        }}
+        onViewDetails={(recipeId) => {
+          setRandomOpen(false);
+          openDetail(recipeId);
+        }}
+      />
 
       <BrewConfirmDialog
         open={brewTarget != null}
