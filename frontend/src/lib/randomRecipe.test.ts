@@ -4,6 +4,7 @@ import type { RecipeContent, RecipeRecord } from "../api.ts";
 import { defaultCoffeeRecipe, defaultTeaRecipe } from "./recipeDomain.ts";
 import {
   defaultExcludeOfficial,
+  defaultInStockOnly,
   filterRandomCandidates,
   pickRandomRecipe,
 } from "./randomRecipe.ts";
@@ -273,4 +274,59 @@ test("pickRandomRecipe handles empty, single, full no-repeat cycle, reset withou
   });
   assert.equal(fromArray?.recipe.recipe_id, "d");
   assert.equal(fromArray?.resetCycle, false);
+});
+
+test("inStockOnly filters coffee modes, fails closed when set missing, and bypasses tea mode", () => {
+  const cIn = makeRecipe("c-in", {
+    name: "Kenya In Stock",
+    source: "web",
+    content: { ...defaultCoffeeRecipe(), kind: "hot" },
+  });
+  const cOut = makeRecipe("c-out", {
+    name: "Peru Finished",
+    source: "web",
+    content: { ...defaultCoffeeRecipe(), kind: "flash-brew" },
+  });
+  const tea = makeRecipe("tea-1", {
+    name: "Oolong",
+    source: "web",
+    content: defaultTeaRecipe(),
+  });
+  const lib = [cIn, cOut, tea];
+  const inStockIds = new Set(["c-in"]);
+
+  assert.deepEqual(
+    filterRandomCandidates(lib, {
+      mode: "all",
+      excludeOfficial: false,
+      inStockOnly: true,
+      inStockRecipeIds: inStockIds,
+    }).map((r) => r.recipe_id),
+    ["c-in"],
+  );
+  // Missing set fails closed on non-tea modes
+  assert.deepEqual(
+    filterRandomCandidates(lib, {
+      mode: "coffee",
+      excludeOfficial: false,
+      inStockOnly: true,
+    }),
+    [],
+  );
+  // Tea mode automatically bypasses inStockOnly
+  assert.deepEqual(
+    filterRandomCandidates(lib, {
+      mode: "tea",
+      excludeOfficial: false,
+      inStockOnly: true,
+      inStockRecipeIds: inStockIds,
+    }).map((r) => r.recipe_id),
+    ["tea-1"],
+  );
+
+  assert.equal(defaultInStockOnly(lib, "all", true, inStockIds), true);
+  assert.equal(defaultInStockOnly(lib, "hot", true, inStockIds), true);
+  assert.equal(defaultInStockOnly(lib, "flash-brew", true, inStockIds), false);
+  assert.equal(defaultInStockOnly(lib, "tea", true, inStockIds), false);
+  assert.equal(defaultInStockOnly(lib, "all", true, new Set()), false);
 });

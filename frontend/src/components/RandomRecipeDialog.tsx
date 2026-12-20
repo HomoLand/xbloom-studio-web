@@ -11,6 +11,7 @@ import type { RecipeContent, RecipeRecord } from "../api";
 import { useI18n } from "../i18n/I18nContext";
 import {
   defaultExcludeOfficial,
+  defaultInStockOnly,
   filterRandomCandidates,
   pickRandomRecipe,
   type RandomPickResult,
@@ -53,6 +54,7 @@ function prefersReducedMotion(): boolean {
 export function RandomRecipeDialog({
   open,
   recipes,
+  inStockRecipeIds,
   initialMode,
   initialQuery,
   renderBadge,
@@ -62,6 +64,7 @@ export function RandomRecipeDialog({
 }: {
   open: boolean;
   recipes: RecipeRecord[];
+  inStockRecipeIds: ReadonlySet<string>;
   initialMode: RandomPoolMode;
   initialQuery: string;
   renderBadge: (recipe: RecipeRecord) => ReactNode;
@@ -75,6 +78,15 @@ export function RandomRecipeDialog({
   const [excludeOfficial, setExcludeOfficial] = useState(() =>
     defaultExcludeOfficial(recipes, initialMode, initialQuery.trim()),
   );
+  const [inStockOnly, setInStockOnly] = useState(() =>
+    defaultInStockOnly(
+      recipes,
+      initialMode,
+      defaultExcludeOfficial(recipes, initialMode, initialQuery.trim()),
+      inStockRecipeIds,
+      initialQuery.trim(),
+    ),
+  );
   const [picked, setPicked] = useState<RecipeRecord | null>(null);
   const [seenIds, setSeenIds] = useState<Set<string>>(() => new Set());
   const [rolling, setRolling] = useState(false);
@@ -85,19 +97,23 @@ export function RandomRecipeDialog({
   const seenIdsRef = useRef<Set<string>>(new Set());
   const lastIdRef = useRef<string | null>(null);
   const prevRecipesRef = useRef<RecipeRecord[]>(recipes);
+  const prevInStockRef = useRef<ReadonlySet<string>>(inStockRecipeIds);
   const recipesRef = useRef<RecipeRecord[]>(recipes);
+  const inStockRecipeIdsRef = useRef<ReadonlySet<string>>(inStockRecipeIds);
   const initialModeRef = useRef<RandomPoolMode>(initialMode);
   const initialQueryRef = useRef<string>(initialQuery);
   const filtersRef = useRef({
     mode,
     excludeOfficial,
+    inStockOnly,
     activeQuery,
   });
 
   recipesRef.current = recipes;
+  inStockRecipeIdsRef.current = inStockRecipeIds;
   initialModeRef.current = initialMode;
   initialQueryRef.current = initialQuery;
-  filtersRef.current = { mode, excludeOfficial, activeQuery };
+  filtersRef.current = { mode, excludeOfficial, inStockOnly, activeQuery };
 
   const clearTimers = useCallback(() => {
     rollGenRef.current += 1;
@@ -208,25 +224,38 @@ export function RandomRecipeDialog({
     const nextMode = initialModeRef.current;
     const nextQuery = initialQueryRef.current.trim();
     const currentRecipes = recipesRef.current;
+    const currentInStock = inStockRecipeIdsRef.current;
     const nextExclude = defaultExcludeOfficial(
       currentRecipes,
       nextMode,
       nextQuery,
     );
+    const nextInStock = defaultInStockOnly(
+      currentRecipes,
+      nextMode,
+      nextExclude,
+      currentInStock,
+      nextQuery,
+    );
 
     prevRecipesRef.current = currentRecipes;
+    prevInStockRef.current = currentInStock;
     filtersRef.current = {
       mode: nextMode,
       excludeOfficial: nextExclude,
+      inStockOnly: nextInStock,
       activeQuery: nextQuery,
     };
     setMode(nextMode);
     setActiveQuery(nextQuery);
     setExcludeOfficial(nextExclude);
+    setInStockOnly(nextInStock);
 
     const pool = filterRandomCandidates(currentRecipes, {
       mode: nextMode,
       excludeOfficial: nextExclude,
+      inStockOnly: nextInStock,
+      inStockRecipeIds: currentInStock,
       query: nextQuery,
     });
     startRoll(pool, { resetCycle: true });
@@ -236,30 +265,44 @@ export function RandomRecipeDialog({
     };
   }, [open, clearTimers, resetCycleState, startRoll]);
 
-  // If recipes prop updates while open (e.g. cloud sync/refresh), cancel timers and roll fresh.
+  // If recipes or inStockRecipeIds update while open, cancel timers and roll fresh.
   useEffect(() => {
     if (!open) return;
-    if (prevRecipesRef.current === recipes) return;
+    if (
+      prevRecipesRef.current === recipes &&
+      prevInStockRef.current === inStockRecipeIds
+    ) {
+      return;
+    }
     prevRecipesRef.current = recipes;
+    prevInStockRef.current = inStockRecipeIds;
 
-    const { mode: curMode, excludeOfficial: curExclude, activeQuery: curQuery } =
-      filtersRef.current;
+    const {
+      mode: curMode,
+      excludeOfficial: curExclude,
+      inStockOnly: curInStockOnly,
+      activeQuery: curQuery,
+    } = filtersRef.current;
     const pool = filterRandomCandidates(recipes, {
       mode: curMode,
       excludeOfficial: curExclude,
+      inStockOnly: curInStockOnly,
+      inStockRecipeIds,
       query: curQuery,
     });
     startRoll(pool, { resetCycle: true });
-  }, [open, recipes, startRoll]);
+  }, [open, recipes, inStockRecipeIds, startRoll]);
 
   const candidates = useMemo(
     () =>
       filterRandomCandidates(recipes, {
         mode,
         excludeOfficial,
+        inStockOnly,
+        inStockRecipeIds,
         query: activeQuery,
       }),
-    [recipes, mode, excludeOfficial, activeQuery],
+    [recipes, mode, excludeOfficial, inStockOnly, inStockRecipeIds, activeQuery],
   );
 
   const canIncludeOfficialForPool = useMemo(() => {
@@ -268,24 +311,59 @@ export function RandomRecipeDialog({
       filterRandomCandidates(recipes, {
         mode,
         excludeOfficial: false,
+        inStockOnly,
+        inStockRecipeIds,
         query: activeQuery,
       }).length > 0
     );
-  }, [excludeOfficial, candidates.length, recipes, mode, activeQuery]);
+  }, [
+    excludeOfficial,
+    candidates.length,
+    recipes,
+    mode,
+    inStockOnly,
+    inStockRecipeIds,
+    activeQuery,
+  ]);
+
+  const canRelaxInStockForPool = useMemo(() => {
+    if (!inStockOnly || mode === "tea" || candidates.length > 0) return false;
+    return (
+      filterRandomCandidates(recipes, {
+        mode,
+        excludeOfficial,
+        inStockOnly: false,
+        inStockRecipeIds,
+        query: activeQuery,
+      }).length > 0
+    );
+  }, [
+    inStockOnly,
+    mode,
+    candidates.length,
+    recipes,
+    excludeOfficial,
+    inStockRecipeIds,
+    activeQuery,
+  ]);
 
   const applyFiltersAndRoll = useCallback(
     (next: {
       mode: RandomPoolMode;
       excludeOfficial: boolean;
+      inStockOnly: boolean;
       activeQuery: string;
     }) => {
       filtersRef.current = next;
       setMode(next.mode);
       setExcludeOfficial(next.excludeOfficial);
+      setInStockOnly(next.inStockOnly);
       setActiveQuery(next.activeQuery);
       const pool = filterRandomCandidates(recipesRef.current, {
         mode: next.mode,
         excludeOfficial: next.excludeOfficial,
+        inStockOnly: next.inStockOnly,
+        inStockRecipeIds: inStockRecipeIdsRef.current,
         query: next.activeQuery,
       });
       startRoll(pool, { resetCycle: true });
@@ -298,6 +376,7 @@ export function RandomRecipeDialog({
     applyFiltersAndRoll({
       mode: nextMode,
       excludeOfficial,
+      inStockOnly,
       activeQuery,
     });
   };
@@ -306,6 +385,17 @@ export function RandomRecipeDialog({
     applyFiltersAndRoll({
       mode,
       excludeOfficial: !excludeOfficial,
+      inStockOnly,
+      activeQuery,
+    });
+  };
+
+  const handleToggleInStockOnly = () => {
+    if (mode === "tea" || inStockRecipeIds.size === 0) return;
+    applyFiltersAndRoll({
+      mode,
+      excludeOfficial,
+      inStockOnly: !inStockOnly,
       activeQuery,
     });
   };
@@ -314,6 +404,7 @@ export function RandomRecipeDialog({
     applyFiltersAndRoll({
       mode,
       excludeOfficial,
+      inStockOnly,
       activeQuery: "",
     });
   };
@@ -322,15 +413,33 @@ export function RandomRecipeDialog({
     applyFiltersAndRoll({
       mode,
       excludeOfficial: false,
+      inStockOnly,
+      activeQuery,
+    });
+  };
+
+  const handleRelaxInStock = () => {
+    applyFiltersAndRoll({
+      mode,
+      excludeOfficial,
+      inStockOnly: false,
       activeQuery,
     });
   };
 
   const handleResetFilters = () => {
     const nextExclude = defaultExcludeOfficial(recipesRef.current, "all", "");
+    const nextInStock = defaultInStockOnly(
+      recipesRef.current,
+      "all",
+      nextExclude,
+      inStockRecipeIdsRef.current,
+      "",
+    );
     applyFiltersAndRoll({
       mode: "all",
       excludeOfficial: nextExclude,
+      inStockOnly: nextInStock,
       activeQuery: "",
     });
   };
@@ -402,6 +511,26 @@ export function RandomRecipeDialog({
                 {t("recipes.randomExcludeOfficial")}
               </button>
 
+              {inStockRecipeIds.size > 0 ? (
+                <button
+                  type="button"
+                  aria-pressed={mode !== "tea" && inStockOnly}
+                  disabled={mode === "tea"}
+                  data-testid="random-in-stock-only"
+                  onClick={handleToggleInStockOnly}
+                  className={cx(
+                    "inline-flex h-7 items-center rounded-full border px-3 text-xs font-medium transition-colors",
+                    "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40",
+                    "disabled:pointer-events-none disabled:opacity-40",
+                    mode !== "tea" && inStockOnly
+                      ? "border-accent-green/50 bg-accent-green/15 text-accent-green"
+                      : "border-line bg-surface-2 text-ink-muted hover:text-ink",
+                  )}
+                >
+                  {t("recipes.randomInStockOnly")}
+                </button>
+              ) : null}
+
               {activeQuery ? (
                 <span className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border border-line bg-surface-2 py-1 pl-2.5 pr-1 text-xs text-ink-muted">
                   <span className="truncate">
@@ -433,8 +562,20 @@ export function RandomRecipeDialog({
               description={t("recipes.randomEmptyHint")}
               showMachine={false}
               action={
-                canIncludeOfficialForPool || canResetFilters ? (
+                canRelaxInStockForPool ||
+                canIncludeOfficialForPool ||
+                canResetFilters ? (
                   <div className="flex flex-wrap items-center justify-center gap-2">
+                    {canRelaxInStockForPool ? (
+                      <Button
+                        size="sm"
+                        variant="brand"
+                        data-testid="random-relax-instock-btn"
+                        onClick={handleRelaxInStock}
+                      >
+                        {t("recipes.randomRelaxInStock")}
+                      </Button>
+                    ) : null}
                     {canIncludeOfficialForPool ? (
                       <Button
                         size="sm"

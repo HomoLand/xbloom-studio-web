@@ -10,6 +10,8 @@ export type RandomPoolMode = "all" | "coffee" | "flash-brew" | "hot" | "tea";
 export type RandomPoolOptions = {
   mode: RandomPoolMode;
   excludeOfficial: boolean;
+  inStockOnly?: boolean;
+  inStockRecipeIds?: ReadonlySet<string>;
   query?: string;
 };
 
@@ -56,12 +58,22 @@ export function filterRandomCandidates(
   options: RandomPoolOptions,
 ): RecipeRecord[] {
   const normalizedQuery = (options.query ?? "").trim().toLowerCase();
+  const effectiveInStock = Boolean(
+    options.inStockOnly && options.mode !== "tea",
+  );
   return recipes.filter((r) => {
     const c = r.latest_revision?.content;
     if (c == null || (!isCoffeeContent(c) && !isTeaContent(c))) {
       return false;
     }
     if (options.excludeOfficial && r.source === "official") {
+      return false;
+    }
+    if (
+      effectiveInStock &&
+      (options.inStockRecipeIds == null ||
+        !options.inStockRecipeIds.has(r.recipe_id))
+    ) {
       return false;
     }
     if (!matchesMode(c, options.mode)) {
@@ -118,5 +130,25 @@ export function defaultExcludeOfficial(
   return (
     filterRandomCandidates(recipes, { mode, excludeOfficial: true, query })
       .length > 0
+  );
+}
+
+export function defaultInStockOnly(
+  recipes: RecipeRecord[],
+  mode: RandomPoolMode,
+  excludeOfficial: boolean,
+  inStockRecipeIds: ReadonlySet<string>,
+  query?: string,
+): boolean {
+  return (
+    mode !== "tea" &&
+    inStockRecipeIds.size > 0 &&
+    filterRandomCandidates(recipes, {
+      mode,
+      excludeOfficial,
+      inStockOnly: true,
+      inStockRecipeIds,
+      query,
+    }).length > 0
   );
 }

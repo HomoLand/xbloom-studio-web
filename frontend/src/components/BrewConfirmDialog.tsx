@@ -26,6 +26,7 @@ export type BrewTarget = {
   content: RecipeContent;
   revision?: RecipeRevision | null;
   recipeName?: string;
+  beanId?: string | null;
 };
 
 type Props = {
@@ -91,6 +92,15 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
     setUncertain(false);
     setBlockMutation(false);
 
+    const buildBleJournal = (wfId: string) => ({
+      recipe_name: target.recipeName ?? recipeDisplayName(content),
+      recipe_revision_id: target.recipeRevisionId,
+      workflow_id: wfId,
+      bean_id: target.beanId ?? null,
+      dose_g: isCoffeeContent(content) ? content.dose_g : null,
+      kind: isTeaContent(content) ? "tea" : content.kind,
+    });
+
     const beverage = kind;
     let workflowId = loadedWorkflowId;
     try {
@@ -110,32 +120,17 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
         workflowId = newRequestId("webble");
         if (isTeaContent(content)) {
           await bleSession.loadTea(content, {
-            journal: {
-              recipe_name: target.recipeName ?? recipeDisplayName(content),
-              recipe_revision_id: target.recipeRevisionId,
-              workflow_id: workflowId,
-              kind: "tea",
-            },
+            journal: buildBleJournal(workflowId),
           });
         } else {
           await bleSession.loadCoffee(content, {
-            journal: {
-              recipe_name: target.recipeName ?? recipeDisplayName(content),
-              recipe_revision_id: target.recipeRevisionId,
-              workflow_id: workflowId,
-              kind: content.kind,
-            },
+            journal: buildBleJournal(workflowId),
           });
         }
         setLoadedWorkflowId(workflowId);
         persistWorkflow(workflowId, beverage, target.recipeRevisionId);
       } else {
-        bleSession.beginBrewJournal({
-          recipe_name: target.recipeName ?? recipeDisplayName(content),
-          recipe_revision_id: target.recipeRevisionId,
-          workflow_id: workflowId,
-          kind: isTeaContent(content) ? "tea" : content.kind,
-        });
+        bleSession.beginBrewJournal(buildBleJournal(workflowId));
       }
 
       setBusy("start");

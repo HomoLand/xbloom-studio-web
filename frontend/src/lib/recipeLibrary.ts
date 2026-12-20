@@ -87,6 +87,7 @@ function signature(recipe: RecipeRecord): string {
   const coffee = isCoffeeContent(content);
   return JSON.stringify([
     recipe.name?.trim(), content.kind,
+    recipe.metadata?.bean_id ?? null,
     coffee ? [content.dripper?.toLowerCase().startsWith("omni") ? "omni" : content.dripper,
       content.dose_g, content.grind, content.water_ml,
       content.hot_water_ml ?? (content.kind === "hot" ? content.water_ml : null),

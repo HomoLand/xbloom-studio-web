@@ -119,3 +119,14 @@ test("host cloud_sync metadata deduplicates pulled cloud twin, preserves fidelit
     [],
   );
 });
+
+test("identical brew parameters bound to different beans stay separate", () => {
+  const beanA = recipe("rcp_a", { metadata: { bean_id: "bean_kenya" } });
+  const beanB = recipe("rcp_b", { metadata: { bean_id: "bean_ethiopia" } });
+  const unlinked = recipe("rcp_c");
+  const merged = mergeRecipeLibrary([beanA, beanB, unlinked], []);
+  assert.deepEqual(
+    merged.map((r) => r.recipe_id),
+    ["rcp_a", "rcp_b", "rcp_c"],
+  );
+});

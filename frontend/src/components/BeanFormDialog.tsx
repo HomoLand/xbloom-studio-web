@@ -1,0 +1,431 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { Trash2 } from "lucide-react";
+import {
+  api,
+  type BeanCreateInput,
+  type BeanRecord,
+  type BeanStatus,
+  type BeanUpdateInput,
+} from "../api";
+import { useI18n } from "../i18n/I18nContext";
+import {
+  Alert,
+  Button,
+  Dialog,
+  Field,
+  Segmented,
+  TextArea,
+  TextInput,
+} from "./ui";
+
+type Props = {
+  open: boolean;
+  bean: BeanRecord | null;
+  onClose: () => void;
+  onSaved: (bean: BeanRecord) => void;
+  onDeleted?: (beanId: string) => void;
+};
+
+type FormState = {
+  name: string;
+  roaster: string;
+  status: BeanStatus;
+  origin: string;
+  process: string;
+  roast_level: string;
+  altitude: string;
+  flavor_notes: string;
+  roast_date: string;
+  weight_g: string;
+  remaining_g: string;
+  notes: string;
+};
+
+function initialForm(bean: BeanRecord | null): FormState {
+  return {
+    name: bean?.name ?? "",
+    roaster: bean?.roaster ?? "",
+    status: bean?.status ?? "in_stock",
+    origin: bean?.origin ?? "",
+    process: bean?.process ?? "",
+    roast_level: bean?.roast_level ?? "",
+    altitude: bean?.altitude ?? "",
+    flavor_notes: bean?.flavor_notes ?? "",
+    roast_date: bean?.roast_date ?? "",
+    weight_g: bean?.weight_g != null ? String(bean.weight_g) : "",
+    remaining_g: bean?.remaining_g != null ? String(bean.remaining_g) : "",
+    notes: bean?.notes ?? "",
+  };
+}
+
+function normStr(val: string): string | null {
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normNum(val: string): number | null {
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : Number.NaN;
+}
+
+export function BeanFormDialog({
+  open,
+  bean,
+  onClose,
+  onSaved,
+  onDeleted,
+}: Props) {
+  const { t } = useI18n();
+  const [form, setForm] = useState<FormState>(() => initialForm(bean));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const isEdit = bean != null;
+
+  useEffect(() => {
+    if (!open) return;
+    setForm(initialForm(bean));
+    setError(null);
+    setConfirmDelete(false);
+    setBusy(false);
+  }, [open, bean]);
+
+  const setField = <K extends keyof FormState>(key: K, value: FormState[K]) => {
+    setForm((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleClose = () => {
+    if (busy) return;
+    onClose();
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setError(null);
+
+    const name = form.name.trim();
+    if (!name) {
+      setError(t("beans.nameRequired"));
+      return;
+    }
+
+    const weightG = normNum(form.weight_g);
+    const remainingG = normNum(form.remaining_g);
+    if (
+      Number.isNaN(weightG) ||
+      (weightG != null && (weightG <= 0 || weightG > 50000))
+    ) {
+      setError(t("beans.invalidWeight"));
+      return;
+    }
+    if (
+      Number.isNaN(remainingG) ||
+      (remainingG != null && (remainingG < 0 || remainingG > 50000))
+    ) {
+      setError(t("beans.invalidWeight"));
+      return;
+    }
+
+    setBusy(true);
+    try {
+      if (!isEdit) {
+        const body: BeanCreateInput = {
+          name,
+          roaster: normStr(form.roaster),
+          origin: normStr(form.origin),
+          process: normStr(form.process),
+          roast_level: normStr(form.roast_level),
+          altitude: normStr(form.altitude),
+          flavor_notes: normStr(form.flavor_notes),
+          roast_date: normStr(form.roast_date),
+          status: form.status,
+          weight_g: weightG,
+          remaining_g: remainingG ?? (weightG != null ? weightG : null),
+          notes: normStr(form.notes),
+        };
+        const res = await api.createBean(body);
+        onSaved(res.bean);
+        return;
+      }
+
+      // CRITICAL PATCH RULE (B4): Only send fields that actually changed so
+      // editing name/notes never resets weight_baseline_at / sync cursor.
+      const patch: BeanUpdateInput = {};
+      if (name !== (bean.name ?? "").trim()) {
+        patch.name = name;
+      }
+      const strKeys = [
+        "roaster",
+        "origin",
+        "process",
+        "roast_level",
+        "altitude",
+        "flavor_notes",
+        "roast_date",
+        "notes",
+      ] as const;
+      for (const key of strKeys) {
+        const nextVal = normStr(form[key]);
+        const prevVal = normStr(bean[key] ?? "");
+        if (nextVal !== prevVal) {
+          patch[key] = nextVal;
+        }
+      }
+      if (form.status !== bean.status) {
+        patch.status = form.status;
+      }
+      const prevWeight = bean.weight_g ?? null;
+      if (weightG !== prevWeight) {
+        patch.weight_g = weightG;
+      }
+      const prevRemaining = bean.remaining_g ?? null;
+      if (remainingG !== prevRemaining) {
+        patch.remaining_g = remainingG;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        onSaved(bean);
+        return;
+      }
+      const res = await api.updateBean(bean.bean_id, patch);
+      onSaved(res.bean);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!bean || busy) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await api.deleteBean(bean.bean_id);
+      onDeleted?.(bean.bean_id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  };
+
+  const statusOptions: Array<{ value: BeanStatus; label: string }> = [
+    { value: "in_stock", label: t("beans.statusInStock") },
+    { value: "frozen", label: t("beans.statusFrozen") },
+    { value: "finished", label: t("beans.statusFinished") },
+  ];
+
+  return (
+    <Dialog
+      open={open}
+      title={isEdit ? t("beans.editTitle") : t("beans.createTitle")}
+      onClose={handleClose}
+      busy={busy}
+      size="md"
+    >
+      <form className="space-y-4" onSubmit={(e) => void handleSubmit(e)}>
+        {error ? <Alert tone="red">{error}</Alert> : null}
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label={`${t("beans.fieldName")} *`} htmlFor="bean-name">
+            <TextInput
+              id="bean-name"
+              data-testid="bean-name-input"
+              value={form.name}
+              onChange={(e) => setField("name", e.target.value)}
+              placeholder={t("beans.fieldNamePlaceholder")}
+              required
+              disabled={busy}
+            />
+          </Field>
+          <Field label={t("beans.fieldRoaster")} htmlFor="bean-roaster">
+            <TextInput
+              id="bean-roaster"
+              value={form.roaster}
+              onChange={(e) => setField("roaster", e.target.value)}
+              placeholder={t("beans.fieldRoasterPlaceholder")}
+              disabled={busy}
+            />
+          </Field>
+        </div>
+
+        <Field label={t("beans.fieldStatus")}>
+          <Segmented
+            ariaLabel={t("beans.fieldStatus")}
+            value={form.status}
+            onChange={(v) => setField("status", v)}
+            options={statusOptions}
+          />
+        </Field>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label={t("beans.fieldOrigin")} htmlFor="bean-origin">
+            <TextInput
+              id="bean-origin"
+              value={form.origin}
+              onChange={(e) => setField("origin", e.target.value)}
+              placeholder={t("beans.fieldOriginPlaceholder")}
+              disabled={busy}
+            />
+          </Field>
+          <Field label={t("beans.fieldProcess")} htmlFor="bean-process">
+            <TextInput
+              id="bean-process"
+              value={form.process}
+              onChange={(e) => setField("process", e.target.value)}
+              placeholder={t("beans.fieldProcessPlaceholder")}
+              disabled={busy}
+            />
+          </Field>
+          <Field label={t("beans.fieldRoastLevel")} htmlFor="bean-roast-level">
+            <TextInput
+              id="bean-roast-level"
+              value={form.roast_level}
+              onChange={(e) => setField("roast_level", e.target.value)}
+              placeholder={t("beans.fieldRoastLevelPlaceholder")}
+              disabled={busy}
+            />
+          </Field>
+          <Field label={t("beans.fieldAltitude")} htmlFor="bean-altitude">
+            <TextInput
+              id="bean-altitude"
+              value={form.altitude}
+              onChange={(e) => setField("altitude", e.target.value)}
+              placeholder={t("beans.fieldAltitudePlaceholder")}
+              disabled={busy}
+            />
+          </Field>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label={t("beans.fieldFlavor")} htmlFor="bean-flavor">
+            <TextInput
+              id="bean-flavor"
+              value={form.flavor_notes}
+              onChange={(e) => setField("flavor_notes", e.target.value)}
+              placeholder={t("beans.fieldFlavorPlaceholder")}
+              disabled={busy}
+            />
+          </Field>
+          <Field label={t("beans.fieldRoastDate")} htmlFor="bean-roast-date">
+            <TextInput
+              id="bean-roast-date"
+              type="date"
+              value={form.roast_date}
+              onChange={(e) => setField("roast_date", e.target.value)}
+              disabled={busy}
+            />
+          </Field>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label={t("beans.fieldWeightG")} htmlFor="bean-weight">
+              <TextInput
+                id="bean-weight"
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="0.1"
+                value={form.weight_g}
+                onChange={(e) => setField("weight_g", e.target.value)}
+                placeholder="200"
+                disabled={busy}
+              />
+            </Field>
+            <Field label={t("beans.fieldRemainingG")} htmlFor="bean-remaining">
+              <TextInput
+                id="bean-remaining"
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="0.1"
+                value={form.remaining_g}
+                onChange={(e) => setField("remaining_g", e.target.value)}
+                placeholder={isEdit ? "" : form.weight_g || "200"}
+                disabled={busy}
+              />
+            </Field>
+          </div>
+          <p className="text-xs text-ink-faint">{t("beans.weightHint")}</p>
+        </div>
+
+        <Field label={t("beans.fieldNotes")} htmlFor="bean-notes">
+          <TextArea
+            id="bean-notes"
+            value={form.notes}
+            onChange={(e) => setField("notes", e.target.value)}
+            placeholder={t("beans.fieldNotesPlaceholder")}
+            className="min-h-[72px]"
+            disabled={busy}
+          />
+        </Field>
+
+        {isEdit && confirmDelete ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent-red/30 bg-accent-red/8 px-3 py-2.5 text-xs text-accent-red">
+            <span>{t("beans.deleteConfirmInline")}</span>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => setConfirmDelete(false)}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                data-testid="bean-delete-confirm-btn"
+                disabled={busy}
+                onClick={() => void handleDelete()}
+              >
+                {t("beans.deleteConfirmAction")}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div>
+            {isEdit && !confirmDelete ? (
+              <Button
+                size="sm"
+                variant="danger"
+                data-testid="bean-delete-btn"
+                disabled={busy}
+                onClick={() => setConfirmDelete(true)}
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                {t("beans.delete")}
+              </Button>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={handleClose}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              variant="primary"
+              data-testid="bean-save-btn"
+              disabled={busy || !form.name.trim()}
+            >
+              {busy ? t("common.loading") : t("beans.save")}
+            </Button>
+          </div>
+        </div>
+      </form>
+    </Dialog>
+  );
+}

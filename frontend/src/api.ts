@@ -644,6 +644,7 @@ export type RecipeRecord = {
   updated_at?: string;
   metadata?: {
     tags?: string[];
+    bean_id?: string | null;
     cloud_sync?: CloudSyncMeta | null;
     [key: string]: unknown;
   } | null;
@@ -723,6 +724,71 @@ export type RecipeTemplate = {
 
 export type TemplatesResult = {
   templates: RecipeTemplate[];
+};
+
+// ---------------------------------------------------------------------------
+// Domain types - beans ("我的豆仓")
+// ---------------------------------------------------------------------------
+
+export type BeanStatus = "in_stock" | "frozen" | "finished";
+
+export type BeanRecord = {
+  bean_id: string;
+  name: string;
+  roaster?: string | null;
+  origin?: string | null;
+  process?: string | null;
+  roast_level?: string | null;
+  altitude?: string | null;
+  flavor_notes?: string | null;
+  roast_date?: string | null;
+  status: BeanStatus;
+  weight_g?: number | null;
+  remaining_g?: number | null;
+  weight_baseline_at?: string | null;
+  notes?: string | null;
+  recipe_count: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  metadata?: Record<string, unknown>;
+};
+
+export type BeanCreateInput = {
+  name: string;
+  roaster?: string | null;
+  origin?: string | null;
+  process?: string | null;
+  roast_level?: string | null;
+  altitude?: string | null;
+  flavor_notes?: string | null;
+  roast_date?: string | null;
+  status?: BeanStatus;
+  weight_g?: number | null;
+  remaining_g?: number | null;
+  notes?: string | null;
+};
+
+export type BeanUpdateInput = Partial<BeanCreateInput>;
+
+export type BeanConsumeResult = {
+  bean: BeanRecord;
+  deducted_g: number;
+  duplicate: boolean;
+  skipped_untracked: boolean;
+};
+
+export type BeanSyncDeduction = {
+  bean_id: string;
+  bean_name: string;
+  workflow_id: string;
+  grams: number;
+  remaining_g: number;
+};
+
+export type BeanSyncBrewsResult = {
+  synced_count: number;
+  deductions: BeanSyncDeduction[];
+  beans: BeanRecord[];
 };
 
 // ---------------------------------------------------------------------------
@@ -1056,6 +1122,48 @@ export const api = {
       body,
     ),
   templates: () => get<TemplatesResult>("/recipes/templates"),
+  setRecipeBean: (recipeId: string, beanId: string | null) =>
+    postJson<{ recipe: RecipeRecord }>(
+      `/recipes/${encodeURIComponent(recipeId)}/bean`,
+      { bean_id: beanId },
+    ),
+
+  // Beans ("我的豆仓")
+  listBeans: (params?: { query?: string; status?: BeanStatus }) => {
+    const q = new URLSearchParams();
+    if (params?.query) q.set("query", params.query);
+    if (params?.status) q.set("status", params.status);
+    const qs = q.toString();
+    return get<{ count: number; beans: BeanRecord[] }>(
+      `/beans${qs ? `?${qs}` : ""}`,
+    );
+  },
+  createBean: (body: BeanCreateInput) =>
+    postJson<{ bean: BeanRecord }>("/beans", body),
+  updateBean: (beanId: string, body: BeanUpdateInput) =>
+    request<{ bean: BeanRecord }>(
+      `/beans/${encodeURIComponent(beanId)}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
+  deleteBean: (beanId: string) =>
+    request<{ deleted: boolean; bean_id: string; unlinked_recipes: number }>(
+      `/beans/${encodeURIComponent(beanId)}`,
+      { method: "DELETE" },
+    ),
+  consumeBean: (
+    beanId: string,
+    body: {
+      grams: number;
+      dedupe_key?: string;
+      mark_finished_if_empty?: boolean;
+    },
+  ) =>
+    postJson<BeanConsumeResult>(
+      `/beans/${encodeURIComponent(beanId)}/consume`,
+      body,
+    ),
+  syncBeanBrews: () =>
+    postJson<BeanSyncBrewsResult>("/beans/sync-brews", {}),
 
   // Device - load by revision id only
   coffeeLoad: (body: LoadBody) =>

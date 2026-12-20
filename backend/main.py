@@ -50,7 +50,7 @@ from design.routes import (
     initialize_design_at_startup,
     router as design_router,
 )
-from routes import account, catalog, device, history, recipes
+from routes import account, beans, catalog, device, history, recipes
 from web_security import (
     CORS_ALLOW_HEADERS,
     CORS_ALLOW_METHODS,
@@ -212,6 +212,7 @@ def create_app(
     application.include_router(account.router)
     application.include_router(device.router)
     application.include_router(recipes.router)
+    application.include_router(beans.router)
     application.include_router(catalog.router)
     application.include_router(history.router)
     application.include_router(design_router)

@@ -111,6 +111,10 @@ class ArchiveRestoreBody(StrictRequestModel):
     expected_latest_revision_id: str = Field(min_length=1)
 
 
+class RecipeBeanBody(StrictRequestModel):
+    bean_id: str | None = Field(default=None, min_length=1, max_length=120)
+
+
 class CloudSyncMetaBody(StrictRequestModel):
     """Persist or clear xBloom account cloud-sync linkage on a host recipe."""
 
@@ -514,7 +518,8 @@ def create_revision(recipe_id: str, body: CreateRevisionBody) -> dict[str, Any]:
     """Create a new revision with mandatory expected-parent OCC (409 on stale)."""
 
     try:
-        with state_store() as store:
+        # A stale tags merge could restore a bean link that was just removed.
+        with state_store() as store, store.transaction():
             metadata: dict[str, Any] | None = None
             if body.tags is not None:
                 existing = store.get_recipe(recipe_id)
@@ -537,18 +542,47 @@ def create_revision(recipe_id: str, body: CreateRevisionBody) -> dict[str, Any]:
     return result
 
 
+def _editable_recipe_metadata(store: Any, recipe_id: str) -> dict[str, Any]:
+    existing = store.get_recipe(recipe_id)
+    if existing is None:
+        _raise_http(404, "not_found", f"unknown recipe_id {recipe_id!r}")
+    if existing.get("archived_at"):
+        _raise_http(409, "conflict", f"recipe {recipe_id!r} is archived")
+    return dict(existing.get("metadata") or {})
+
+
+@router.post("/{recipe_id}/bean")
+def update_recipe_bean(recipe_id: str, body: RecipeBeanBody) -> dict[str, Any]:
+    """Settle completed brews against the old link before changing it."""
+
+    # beans imports the shared request and storage helpers from this module.
+    from routes.beans import sync_bridge_brews_in_tx
+
+    try:
+        with state_store() as store, store.transaction() as conn:
+            sync_bridge_brews_in_tx(conn)
+            meta = _editable_recipe_metadata(store, recipe_id)
+            if body.bean_id is None:
+                meta.pop("bean_id", None)
+            else:
+                if store.get_bean(body.bean_id) is None:
+                    _raise_http(404, "not_found", f"unknown bean_id {body.bean_id!r}")
+                meta["bean_id"] = body.bean_id
+            updated = store.upsert_recipe(recipe_id=recipe_id, metadata=meta)
+            latest = store.get_latest_recipe_revision(recipe_id)
+    except StorageError as exc:
+        _map_storage_error(exc)
+        raise  # pragma: no cover
+    return {"recipe": {**updated, "latest_revision": latest}}
+
+
 @router.post("/{recipe_id}/cloud-meta")
 def update_cloud_meta(recipe_id: str, body: CloudSyncMetaBody) -> dict[str, Any]:
     """Update or clear xBloom cloud sync metadata without creating a revision."""
 
     try:
-        with state_store() as store:
-            existing = store.get_recipe(recipe_id)
-            if existing is None:
-                _raise_http(404, "not_found", f"unknown recipe_id {recipe_id!r}")
-            if existing.get("archived_at"):
-                _raise_http(409, "conflict", f"recipe {recipe_id!r} is archived")
-            meta = dict(existing.get("metadata") or {})
+        with state_store() as store, store.transaction():
+            meta = _editable_recipe_metadata(store, recipe_id)
             if body.table_id is None:
                 meta.pop("cloud_sync", None)
             else:

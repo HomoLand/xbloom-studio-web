@@ -1,0 +1,341 @@
+"""Bean inventory, explicit consumption and cursor-based Bridge settlement."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter
+from public_contract import SafeValidationRoute
+from pydantic import Field, StringConstraints, field_validator
+from routes.recipes import (
+    StrictRequestModel,
+    _map_storage_error,
+    _raise_http,
+    state_store,
+)
+from xbloom_storage import StateStore, StorageError, canonical_json, utc_now
+
+router = APIRouter(prefix="/api/beans", tags=["beans"], route_class=SafeValidationRoute)
+
+BeanStatus = Literal["in_stock", "frozen", "finished"]
+BeanName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+_STATUS_RANK = {"in_stock": 0, "frozen": 1, "finished": 2}
+_COLUMNS = {"name", "origin", "process", "roast_level", "altitude", "flavor_notes", "roast_date"}
+_META_FIELDS = {"roaster", "status", "weight_g", "notes"}
+
+
+class _BeanFields(StrictRequestModel):
+    roaster: str | None = Field(default=None, max_length=120)
+    origin: str | None = Field(default=None, max_length=120)
+    process: str | None = Field(default=None, max_length=80)
+    roast_level: str | None = Field(default=None, max_length=80)
+    altitude: str | None = Field(default=None, max_length=80)
+    flavor_notes: str | None = Field(default=None, max_length=300)
+    roast_date: str | None = Field(default=None, pattern=r"^(?:[0-9]{4}-[0-9]{2}-[0-9]{2})?$")
+    weight_g: float | None = Field(default=None, gt=0, le=50000)
+    remaining_g: float | None = Field(default=None, ge=0, le=50000)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class CreateBeanBody(_BeanFields):
+    name: BeanName
+    status: BeanStatus = "in_stock"
+
+
+class UpdateBeanBody(_BeanFields):
+    name: BeanName | None = None
+    status: BeanStatus | None = None
+
+    @field_validator("name", "status")
+    @classmethod
+    def _not_null_if_supplied(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("field cannot be null")
+        return value
+
+
+class ConsumeBeanBody(StrictRequestModel):
+    grams: float = Field(gt=0, le=500)
+    dedupe_key: str | None = Field(default=None, min_length=1, max_length=200)
+    mark_finished_if_empty: bool = False
+
+
+@contextmanager
+def _bean_transaction() -> Iterator[tuple[StateStore, sqlite3.Connection]]:
+    try:
+        with state_store() as store, store.transaction() as conn:
+            yield store, conn
+    except StorageError as exc:
+        _map_storage_error(exc)
+        raise  # pragma: no cover
+
+
+def _json_object(raw: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _bean_dict(row: sqlite3.Row) -> dict[str, Any]:
+    bean = dict(row)
+    bean["metadata"] = _json_object(bean.pop("metadata_json"))
+    return bean
+
+
+def _get_bean(conn: sqlite3.Connection, bean_id: str) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM beans WHERE bean_id = ?", (bean_id,)).fetchone()
+    if row is None:
+        _raise_http(404, "not_found", f"unknown bean_id {bean_id!r}")
+    return _bean_dict(row)
+
+
+def _recipe_counts(conn: sqlite3.Connection) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for row in conn.execute("SELECT metadata_json FROM recipes WHERE archived_at IS NULL"):
+        bean_id = _json_object(row["metadata_json"]).get("bean_id")
+        if isinstance(bean_id, str):
+            counts[bean_id] += 1
+    return counts
+
+
+def _normalize_bean(row_dict: dict[str, Any], recipe_count: int) -> dict[str, Any]:
+    meta = row_dict["metadata"]
+    status = meta.get("status")
+    return {
+        **row_dict,
+        "status": status if isinstance(status, str) and status in _STATUS_RANK else "in_stock",
+        "roaster": meta.get("roaster"),
+        "weight_g": meta.get("weight_g"),
+        "remaining_g": meta.get("remaining_g"),
+        "weight_baseline_at": meta.get("weight_baseline_at"),
+        "notes": meta.get("notes"),
+        "recipe_count": recipe_count,
+    }
+
+
+def list_normalized_beans(
+    conn: sqlite3.Connection, query: str | None = None, status: BeanStatus | None = None
+) -> list[dict[str, Any]]:
+    counts = _recipe_counts(conn)
+    needle = (query or "").strip().casefold()
+    beans = []
+    for row in conn.execute("SELECT * FROM beans ORDER BY updated_at DESC"):
+        bean = _normalize_bean(_bean_dict(row), counts[row["bean_id"]])
+        if status and bean["status"] != status:
+            continue
+        if needle and not any(
+            needle in str(bean[key] or "").casefold()
+            for key in ("name", "origin", "flavor_notes", "roaster", "process", "notes")
+        ):
+            continue
+        beans.append(bean)
+    # Stable sort keeps the most recently updated beans first within each status.
+    beans.sort(key=lambda bean: _STATUS_RANK[bean["status"]])
+    return beans
+
+
+def _current_history_high_watermark(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COALESCE(MAX(id), 0) FROM history_events").fetchone()[0]
+
+
+def _set_baseline(conn: sqlite3.Connection, meta: dict[str, Any], remaining: float | None) -> None:
+    if remaining is None:
+        for key in ("remaining_g", "weight_baseline_at", "bridge_cursor_id"):
+            meta.pop(key, None)
+    else:
+        meta["remaining_g"] = remaining
+        meta["weight_baseline_at"] = utc_now()
+        meta["bridge_cursor_id"] = _current_history_high_watermark(conn)
+
+
+def _deduct(meta: dict[str, Any], grams: float) -> float:
+    # Consumption never resets the manual baseline or skips pending Bridge events.
+    old = float(meta["remaining_g"])
+    meta["remaining_g"] = round(max(0.0, old - grams), 1)
+    return round(old - meta["remaining_g"], 1)
+
+
+def _save_metadata(conn: sqlite3.Connection, bean: dict[str, Any]) -> None:
+    conn.execute(
+        "UPDATE beans SET metadata_json = ?, updated_at = ? WHERE bean_id = ?",
+        (canonical_json(bean["metadata"]), bean["updated_at"], bean["bean_id"]),
+    )
+
+
+_BRIDGE_BREWS = """
+    SELECT h.id, h.dedupe_key, h.workflow_id, h.recorded_at, w.snapshot_json, r.metadata_json
+    FROM history_events h
+    JOIN workflows w ON w.workflow_id = h.workflow_id
+    JOIN recipe_revisions rr ON rr.revision_id = w.recipe_revision_id
+    JOIN recipes r ON r.recipe_id = rr.recipe_id
+    WHERE h.id > ? AND h.event_kind = 'workflow' AND h.outcome = 'completed'
+      AND h.workflow_id IS NOT NULL
+    ORDER BY h.id ASC
+"""
+
+
+def sync_bridge_brews_in_tx(conn: sqlite3.Connection) -> tuple[list[dict], int]:
+    """Settle the current recipe links. Caller holds the write transaction."""
+
+    high = _current_history_high_watermark(conn)
+    tracked = {}
+    cursors = {}
+    for row in conn.execute("SELECT * FROM beans"):
+        bean = _bean_dict(row)
+        meta = bean["metadata"]
+        if meta.get("remaining_g") is not None:
+            tracked[bean["bean_id"]] = bean
+            # A legacy bag without a baseline must not inherit historical brews.
+            cursors[bean["bean_id"]] = int(meta.get("bridge_cursor_id", high))
+    if not tracked:
+        return [], high
+
+    deductions = []
+    changed = set()
+    min_cursor = min(cursors.values())
+    if min_cursor < high:
+        for event in conn.execute(_BRIDGE_BREWS, (min_cursor,)):
+            bean_id = _json_object(event["metadata_json"]).get("bean_id")
+            if (
+                not isinstance(bean_id, str)
+                or bean_id not in tracked
+                or event["id"] <= cursors[bean_id]
+            ):
+                continue
+            dose = _json_object(event["snapshot_json"]).get("dose_g")
+            if isinstance(dose, bool) or not isinstance(dose, (int, float)) or not 0 < dose <= 500:
+                continue
+            bean = tracked[bean_id]
+            meta = bean["metadata"]
+            old = float(meta["remaining_g"])
+            deducted = _deduct(meta, float(dose))
+            if meta["remaining_g"] != old:
+                changed.add(bean_id)
+            if deducted > 0 or old > 0:
+                deductions.append(
+                    {
+                        "bean_id": bean_id,
+                        "bean_name": bean["name"],
+                        "workflow_id": event["workflow_id"],
+                        "grams": deducted,
+                        "remaining_g": meta["remaining_g"],
+                    }
+                )
+
+    # Advance even for unrelated or invalid events; cursor-only writes must not reorder bags.
+    for bean_id, bean in tracked.items():
+        meta = bean["metadata"]
+        if bean_id in changed or meta.get("bridge_cursor_id") != high:
+            meta["bridge_cursor_id"] = high
+            if bean_id in changed:
+                bean["updated_at"] = utc_now()
+            _save_metadata(conn, bean)
+    return deductions, high
+
+
+@router.get("")
+def list_beans(query: str | None = None, status: BeanStatus | None = None) -> dict[str, Any]:
+    with _bean_transaction() as (_, conn):
+        beans = list_normalized_beans(conn, query, status)
+    return {"count": len(beans), "beans": beans}
+
+
+@router.post("")
+def create_bean(body: CreateBeanBody) -> dict[str, Any]:
+    meta = body.model_dump(include=_META_FIELDS, exclude_none=True)
+    remaining = body.remaining_g
+    if body.weight_g is not None and "remaining_g" not in body.model_fields_set:
+        remaining = round(body.weight_g, 1)
+    with _bean_transaction() as (store, conn):
+        _set_baseline(conn, meta, remaining)
+        bean = store.upsert_bean(**body.model_dump(include=_COLUMNS), metadata=meta)
+        return {"bean": _normalize_bean(bean, _recipe_counts(conn)[bean["bean_id"]])}
+
+
+@router.post("/sync-brews")
+def sync_brews() -> dict[str, Any]:
+    with _bean_transaction() as (_, conn):
+        deductions, _ = sync_bridge_brews_in_tx(conn)
+        return {
+            "synced_count": len(deductions),
+            "deductions": deductions,
+            "beans": list_normalized_beans(conn),
+        }
+
+
+@router.patch("/{bean_id}")
+def update_bean(bean_id: str, body: UpdateBeanBody) -> dict[str, Any]:
+    with _bean_transaction() as (_, conn):
+        bean = _get_bean(conn, bean_id)
+        bean.update(body.model_dump(include=_COLUMNS, exclude_unset=True))
+        meta = bean["metadata"]
+        meta.update(body.model_dump(include=_META_FIELDS, exclude_unset=True))
+        if "remaining_g" in body.model_fields_set:
+            remaining = None if body.remaining_g is None else round(body.remaining_g, 1)
+            _set_baseline(conn, meta, remaining)
+        bean["updated_at"] = utc_now()
+        conn.execute(
+            """
+            UPDATE beans SET name = :name, origin = :origin, process = :process,
+                roast_level = :roast_level, altitude = :altitude, flavor_notes = :flavor_notes,
+                roast_date = :roast_date, metadata_json = :metadata_json, updated_at = :updated_at
+            WHERE bean_id = :bean_id
+            """,
+            {**bean, "metadata_json": canonical_json(meta)},
+        )
+        return {"bean": _normalize_bean(bean, _recipe_counts(conn)[bean_id])}
+
+
+@router.delete("/{bean_id}")
+def delete_bean(bean_id: str) -> dict[str, Any]:
+    with _bean_transaction() as (_, conn):
+        _get_bean(conn, bean_id)
+        conn.execute("DELETE FROM beans WHERE bean_id = ?", (bean_id,))
+        unlinked = 0
+        rows = conn.execute(
+            "SELECT recipe_id, metadata_json FROM recipes WHERE metadata_json LIKE ?",
+            (f"%{bean_id}%",),
+        ).fetchall()
+        for row in rows:
+            meta = _json_object(row["metadata_json"])
+            if meta.get("bean_id") == bean_id:
+                meta.pop("bean_id")
+                conn.execute(
+                    "UPDATE recipes SET metadata_json = ? WHERE recipe_id = ?",
+                    (canonical_json(meta), row["recipe_id"]),
+                )
+                unlinked += 1
+    return {"deleted": True, "bean_id": bean_id, "unlinked_recipes": unlinked}
+
+
+@router.post("/{bean_id}/consume")
+def consume_bean(bean_id: str, body: ConsumeBeanBody) -> dict[str, Any]:
+    with _bean_transaction() as (_, conn):
+        bean = _get_bean(conn, bean_id)
+        meta = bean["metadata"]
+        untracked = meta.get("remaining_g") is None
+        keys = list(meta.get("consumed_keys") or [])
+        duplicate = not untracked and body.dedupe_key is not None and body.dedupe_key in keys
+        deducted = 0.0
+        if not untracked and not duplicate:
+            deducted = _deduct(meta, body.grams)
+            if body.dedupe_key:
+                keys.append(body.dedupe_key)
+                meta["consumed_keys"] = keys[-200:]
+            if body.mark_finished_if_empty and meta["remaining_g"] <= 0:
+                meta["status"] = "finished"
+            bean["updated_at"] = utc_now()
+            _save_metadata(conn, bean)
+        return {
+            "bean": _normalize_bean(bean, _recipe_counts(conn)[bean_id]),
+            "deducted_g": deducted,
+            "duplicate": duplicate,
+            "skipped_untracked": untracked,
+        }

@@ -41,6 +41,14 @@ import {
   Spinner,
   StatusPill,
 } from "../components/ui";
+import {
+  analyzeBrewTelemetry,
+  appendBridgeTelemetrySamples,
+  initialTelemetryCarry,
+  type BrewTelemetryAnalysis,
+  type TelemetryCarry,
+  type TelemetrySample,
+} from "../lib/brewTelemetry";
 import { classifyOperationalError } from "../lib/apiErrors";
 import { useI18n } from "../i18n/I18nContext";
 import {
@@ -115,6 +123,9 @@ export default function Dashboard() {
     readStoredWorkflow(),
   );
   const [events, setEvents] = useState<BridgeEvent[]>([]);
+  const [bridgeTelemetrySamples, setBridgeTelemetrySamples] = useState<
+    TelemetrySample[]
+  >([]);
   const [loading, setLoading] = useState(true);
   const [observeHealth, setObserveHealth] = useState<ObserveHealth>("ok");
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -153,6 +164,9 @@ export default function Dashboard() {
    * Consumed only after a successful status response.
    */
   const clearStickyBusyPendingRef = useRef(false);
+  const syncedTerminalWorkflows = useRef(new Set<string>());
+  const bridgeTelemetryRef = useRef<TelemetrySample[]>([]);
+  const telemetryCarryRef = useRef<TelemetryCarry>(initialTelemetryCarry());
 
   const summary = useMemo(() => readWorkflowSummary(bridge), [bridge]);
   const recovery = useMemo(() => readRecoveryState(bridge), [bridge]);
@@ -272,6 +286,9 @@ export default function Dashboard() {
         // responses for the old instance cannot overwrite the new timeline.
         eventGenerationRef.current += 1;
         cursorRef.current = applied.cursor;
+        bridgeTelemetryRef.current = [];
+        telemetryCarryRef.current = initialTelemetryCarry();
+        setBridgeTelemetrySamples([]);
         setEvents([]);
         setEventSyncWarning(null);
       } else if (inst && !cursorRef.current.instanceId) {
@@ -409,6 +426,9 @@ export default function Dashboard() {
           Boolean(page.gap_detected),
         );
         if (gap.clearEvents) {
+          bridgeTelemetryRef.current = [];
+          telemetryCarryRef.current = initialTelemetryCarry();
+          setBridgeTelemetrySamples([]);
           setEvents([]);
         }
         cursorRef.current = gap.cursor;
@@ -442,7 +462,12 @@ export default function Dashboard() {
           cursorRef.current = resync.cursor;
 
           if (resync.persistentGap) {
-            if (resync.clearEvents) setEvents([]);
+            if (resync.clearEvents) {
+              bridgeTelemetryRef.current = [];
+              telemetryCarryRef.current = initialTelemetryCarry();
+              setBridgeTelemetrySamples([]);
+              setEvents([]);
+            }
             setEventSyncWarning(formatEventSyncWarning(resync.gapReason));
             return;
           }
@@ -451,7 +476,16 @@ export default function Dashboard() {
           setEventError(null);
           setEventGuidance(null);
           if (resync.acceptEvents) {
-            const merged = mergeDurableEvents([], full.events ?? []);
+            const fullEvents = full.events ?? [];
+            const rebuilt = appendBridgeTelemetrySamples(
+              [],
+              fullEvents,
+              initialTelemetryCarry(),
+            );
+            bridgeTelemetryRef.current = rebuilt.samples;
+            telemetryCarryRef.current = rebuilt.carry;
+            setBridgeTelemetrySamples(rebuilt.samples);
+            const merged = mergeDurableEvents([], fullEvents);
             setEvents(merged);
           }
           return;
@@ -472,6 +506,18 @@ export default function Dashboard() {
         setEventError(null);
         setEventGuidance(null);
         const incoming = page.events ?? [];
+        if (incoming.length > 0) {
+          const updated = appendBridgeTelemetrySamples(
+            bridgeTelemetryRef.current,
+            incoming,
+            telemetryCarryRef.current,
+          );
+          telemetryCarryRef.current = updated.carry;
+          if (updated.samples !== bridgeTelemetryRef.current) {
+            bridgeTelemetryRef.current = updated.samples;
+            setBridgeTelemetrySamples(updated.samples);
+          }
+        }
         setEvents((prev) => mergeDurableEvents(prev, incoming));
         if (typeof page.next_since === "number") {
           cursorRef.current = {
@@ -528,6 +574,9 @@ export default function Dashboard() {
     cursorRef.current = {
       ...initialEventCursor(cursorRef.current.instanceId),
     };
+    bridgeTelemetryRef.current = [];
+    telemetryCarryRef.current = initialTelemetryCarry();
+    setBridgeTelemetrySamples([]);
     setEvents([]);
     setEventSyncWarning(null);
     setEventError(null);
@@ -737,6 +786,25 @@ export default function Dashboard() {
       : null);
 
   const completed = bleSnapshot.lastCompletedBrew;
+  const completedAnalysis = useMemo(() => {
+    if (!completed || completed.outcome !== "completed") return null;
+    const src =
+      completed.telemetrySamples && completed.telemetrySamples.length > 0
+        ? completed.telemetrySamples
+        : bleSnapshot.telemetrySamples ?? [];
+    if (src.length < 2) return null;
+    return analyzeBrewTelemetry(
+      src.map((s) => ({
+        t: s.t,
+        cupWeightG: s.cupWeightG ?? null,
+        dispensedWaterMl: s.dispensedWaterMl ?? null,
+      })),
+      {
+        doseG: completed.doseG ?? null,
+        isLive: false,
+      },
+    );
+  }, [completed, bleSnapshot.telemetrySamples]);
   const handleBleReleaseClick = useCallback(() => {
     void disconnectBle().catch((e) =>
       setActionError(e instanceof Error ? e.message : String(e)),
@@ -782,6 +850,39 @@ export default function Dashboard() {
     summary && typeof summary === "object"
       ? (summary as Record<string, unknown>)
       : null;
+  const summaryMeta =
+    summaryObj?.metadata && typeof summaryObj.metadata === "object"
+      ? (summaryObj.metadata as Record<string, unknown>)
+      : null;
+  const bridgeDoseG =
+    pickNumber(summaryObj, ["dose_g"]) ??
+    pickNumber(bridgeTargets, ["dose_g"]) ??
+    pickNumber(summaryMeta, ["dose_g"]);
+  const bridgeAnalysis = useMemo(
+    () =>
+      analyzeBrewTelemetry(bridgeTelemetrySamples, {
+        doseG: bridgeDoseG,
+        isLive: !durableTerminal,
+      }),
+    [bridgeTelemetrySamples, bridgeDoseG, durableTerminal],
+  );
+
+  // Trigger best-effort Bean Stash deduction sync when a Bridge workflow reaches terminal (B5).
+  useEffect(() => {
+    if (
+      isStaticDeploy() ||
+      !trackedId ||
+      !durableTerminal ||
+      syncedTerminalWorkflows.current.has(trackedId)
+    ) {
+      return;
+    }
+    syncedTerminalWorkflows.current.add(trackedId);
+    void api.syncBeanBrews().catch(() => {
+      /* server decides based on history_events.outcome = 'completed' */
+    });
+  }, [trackedId, durableTerminal]);
+
   const bridgeTitle =
     asTrimmedString(summaryObj?.recipe_name) ||
     asTrimmedString(summaryObj?.name) ||
@@ -853,6 +954,11 @@ export default function Dashboard() {
                 {" · "}
                 {tMachineOrPhase(null, "terminal")}
               </p>
+              {completedAnalysis && completedAnalysis.verdict !== "insufficient" ? (
+                <div className="mt-2">
+                  <DrawdownDiagnosisStrip analysis={completedAnalysis} />
+                </div>
+              ) : null}
             </div>
             <div className="flex flex-wrap gap-2">
               <Link
@@ -1384,35 +1490,85 @@ export default function Dashboard() {
                       unit={bridgeWaterMl != null ? "ml" : undefined}
                     />
                   </div>
-                  {bridgeTargetMl != null && bridgeWaterMl != null ? (
+                  {bridgeTelemetrySamples.length > 1 ||
+                  (trackedId && !durableTerminal) ||
+                  (bridgeTargetMl != null && bridgeWaterMl != null) ? (
                     <div className="border-t border-line px-4 py-3">
-                      <div className="mb-1.5 flex items-center justify-between text-[11px] text-ink-muted">
-                        <span>{t("dashboard.workflowProgress")}</span>
-                        <span className="tabular-nums">
-                          {Math.min(
-                            100,
-                            Math.round(
-                              (bridgeWaterMl / Math.max(1, bridgeTargetMl)) *
-                                100,
-                            ),
-                          )}
-                          %
-                        </span>
-                      </div>
-                      <div className="h-1.5 overflow-hidden rounded-full bg-surface-3">
-                        <div
-                          className="h-full rounded-full bg-brand transition-[width] duration-300"
-                          style={{
-                            width: `${Math.min(
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span>{t("dashboard.workflowProgress")}</span>
+                          {bridgeAnalysis.wetBrewS != null ? (
+                            <span className="tabular-nums text-ink-faint">
+                              {t("telemetry.wetBrew")}{" "}
+                              {formatSec(bridgeAnalysis.wetBrewS)}
+                            </span>
+                          ) : null}
+                          {!durableTerminal &&
+                          bridgeAnalysis.liveFlowGps != null ? (
+                            <span className="tabular-nums text-ink-faint">
+                              {t("telemetry.liveFlow")}{" "}
+                              {bridgeAnalysis.liveFlowGps.toFixed(2)} g/s
+                            </span>
+                          ) : null}
+                        </div>
+                        {bridgeTargetMl != null && bridgeWaterMl != null ? (
+                          <span className="tabular-nums">
+                            {Math.min(
                               100,
                               Math.round(
                                 (bridgeWaterMl / Math.max(1, bridgeTargetMl)) *
                                   100,
                               ),
-                            )}%`,
-                          }}
-                        />
+                            )}
+                            %
+                          </span>
+                        ) : null}
                       </div>
+                      {bridgeTargetMl != null && bridgeWaterMl != null ? (
+                        <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-surface-3">
+                          <div
+                            className="h-full rounded-full bg-brand transition-[width] duration-300"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.round(
+                                  (bridgeWaterMl /
+                                    Math.max(1, bridgeTargetMl)) *
+                                    100,
+                                ),
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      ) : null}
+                      {bridgeTelemetrySamples.length > 1 ||
+                      (trackedId && !durableTerminal) ? (
+                        <>
+                          <LiveTelemetryChart
+                            samples={bridgeTelemetrySamples}
+                          />
+                          <div className="mt-2 flex gap-3 text-[10px] text-ink-faint">
+                            <span className="inline-flex items-center gap-1">
+                              <span
+                                className="inline-block h-1.5 w-3 rounded-sm"
+                                style={{
+                                  background: "var(--color-chart-water)",
+                                }}
+                              />
+                              {t("dashboard.water")}
+                            </span>
+                            <span className="inline-flex items-center gap-1">
+                              <span
+                                className="inline-block h-1.5 w-3 rounded-sm"
+                                style={{
+                                  background: "var(--color-chart-coffee)",
+                                }}
+                              />
+                              {t("dashboard.cup")}
+                            </span>
+                          </div>
+                        </>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -1512,6 +1668,7 @@ export default function Dashboard() {
                     summary={finalSummary}
                     release={release}
                     workflowId={trackedId}
+                    analysis={bridgeAnalysis}
                   />
                 ) : null}
 
@@ -1653,10 +1810,12 @@ function FinalSummaryPanel({
   summary,
   release,
   workflowId,
+  analysis,
 }: {
   summary: ReturnType<typeof buildFinalSummary>;
   release: ReturnType<typeof bleReleaseLabel>;
   workflowId: string;
+  analysis?: BrewTelemetryAnalysis | null;
 }) {
   const { t } = useI18n();
   const result = summary.result || "terminal";
@@ -1704,6 +1863,11 @@ function FinalSummaryPanel({
         />
         <FieldRow label={t("history.workflow")} value={shortId(workflowId, 14)} />
       </dl>
+      {analysis && analysis.verdict !== "insufficient" ? (
+        <div className="mt-3 border-t border-line pt-2.5">
+          <DrawdownDiagnosisStrip analysis={analysis} />
+        </div>
+      ) : null}
       <div className="mt-3">
         <Link
           to="/history"
@@ -1914,6 +2078,50 @@ function formatEventTime(value: string | number): string {
   return value;
 }
 
+function formatSec(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
+function DrawdownDiagnosisStrip({
+  analysis,
+}: {
+  analysis: BrewTelemetryAnalysis;
+}) {
+  const { t } = useI18n();
+  const verdictMeta: Record<
+    Exclude<BrewTelemetryAnalysis["verdict"], "insufficient">,
+    { tone: "green" | "amber" | "blue"; label: string }
+  > = {
+    smooth: { tone: "green", label: t("telemetry.verdictSmooth") },
+    slow_clog: { tone: "amber", label: t("telemetry.verdictSlowClog") },
+    fast: { tone: "blue", label: t("telemetry.verdictFast") },
+  };
+  if (analysis.verdict === "insufficient") return null;
+  const meta = verdictMeta[analysis.verdict];
+  const parts: string[] = [];
+  if (analysis.wetBrewS != null) {
+    parts.push(`${t("telemetry.wetBrew")} ${formatSec(analysis.wetBrewS)}`);
+  }
+  if (analysis.drawdownTailS != null) {
+    parts.push(`${t("telemetry.tailDrawdown")} ${analysis.drawdownTailS}s`);
+  }
+  if (analysis.retentionRatio != null) {
+    parts.push(`${t("telemetry.retention")} ${analysis.retentionRatio}×`);
+  }
+  return (
+    <div
+      className="flex flex-wrap items-center gap-2 text-xs"
+      data-testid="drawdown-diagnosis"
+    >
+      <StatusPill tone={meta.tone}>{meta.label}</StatusPill>
+      <span className="tabular-nums text-ink-muted">{parts.join(" · ")}</span>
+    </div>
+  );
+}
+
 function formatElapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(s / 60);
@@ -1948,6 +2156,8 @@ function LiveTelemetryChart({
   const tMax = Math.max(...xs) || 1;
   const wMax = Math.max(...water, 1);
   const cMax = Math.max(...cup, 1);
+  // Shared Y scale (ml ≈ g) so dripper water accumulation is visible directly.
+  const yMax = Math.max(wMax, cMax, 1);
   const pathFor = (vals: number[], vmax: number) =>
     vals
       .map((v, i) => {
@@ -1965,13 +2175,13 @@ function LiveTelemetryChart({
       aria-label="Live brew telemetry"
     >
       <path
-        d={pathFor(water, wMax)}
+        d={pathFor(water, yMax)}
         fill="none"
         stroke="var(--color-chart-water)"
         strokeWidth="1.75"
       />
       <path
-        d={pathFor(cup, cMax)}
+        d={pathFor(cup, yMax)}
         fill="none"
         stroke="var(--color-chart-coffee)"
         strokeWidth="1.5"

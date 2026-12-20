@@ -4,9 +4,11 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
+import { api } from "../api";
 import {
   detectWebBluetooth,
   type WebBluetoothCapability,
@@ -47,6 +49,7 @@ export function MachineProvider({ children }: { children: ReactNode }) {
   const [bleSnapshot, setBleSnapshot] = useState<SessionSnapshot>(() =>
     bleSession.snapshot(),
   );
+  const consumedWebBleIds = useRef(new Set<string>());
 
   useEffect(() => {
     const cap = detectWebBluetooth();
@@ -68,6 +71,32 @@ export function MachineProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void bleSession.hydratePairedDevice();
   }, [bleSession]);
+
+  // Best-effort Bean Stash deduction after a completed Web Bluetooth brew.
+  useEffect(() => {
+    const last = bleSnapshot.lastCompletedBrew;
+    if (
+      isStaticDeploy() ||
+      !last ||
+      last.outcome !== "completed" ||
+      !last.workflowId ||
+      !last.beanId ||
+      !last.doseG ||
+      last.doseG <= 0 ||
+      consumedWebBleIds.current.has(last.workflowId)
+    ) {
+      return;
+    }
+    consumedWebBleIds.current.add(last.workflowId);
+    void api
+      .consumeBean(last.beanId, {
+        grams: last.doseG,
+        dedupe_key: `webble:${last.workflowId}`,
+      })
+      .catch(() => {
+        /* best-effort, silent on failure */
+      });
+  }, [bleSnapshot.lastCompletedBrew]);
 
   const setDriver = useCallback(
     (next: MachineDriver) => {

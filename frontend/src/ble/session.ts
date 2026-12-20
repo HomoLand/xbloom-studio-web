@@ -137,6 +137,8 @@ export type BrewJournalMeta = {
   recipe_name?: string;
   recipe_revision_id?: string;
   workflow_id?: string;
+  bean_id?: string | null;
+  dose_g?: number | null;
   kind?: string;
   /** Target total water (ml) for Live View progress. */
   target_water_ml?: number;
@@ -219,9 +221,13 @@ export type SessionSnapshot = {
   lastCompletedBrew: {
     recipeName: string | null;
     recipeRevisionId: string | null;
+    workflowId?: string | null;
+    beanId?: string | null;
+    doseG?: number | null;
     kind: string | null;
     outcome: string;
     at: string;
+    telemetrySamples?: TelemetrySample[];
   } | null;
   /** Latest 40521 identity dump (serial for Easy-mode cloud read). */
   machineInfo: MachineInfo | null;
@@ -266,6 +272,8 @@ export class WebBleSession {
    * until this is set — otherwise tea start is aborted while machine still idle.
    */
   private brewActed = false;
+  /** Set true before sending BLE cancel so racing 0x01/0x24/0x41 never marks completed. */
+  private cancelRequested = false;
   private lastCompletedBrew: SessionSnapshot["lastCompletedBrew"] = null;
   private machineInfo: MachineInfo | null = null;
   private machineInfoWaiters: Array<(info: MachineInfo | null) => void> = [];
@@ -312,7 +320,12 @@ export class WebBleSession {
       pourCount: this.brewMeta?.pour_count ?? null,
       recipeName: this.brewMeta?.recipe_name ?? null,
       lastCompletedBrew: this.lastCompletedBrew
-        ? { ...this.lastCompletedBrew }
+        ? {
+            ...this.lastCompletedBrew,
+            telemetrySamples: this.lastCompletedBrew.telemetrySamples
+              ? this.lastCompletedBrew.telemetrySamples.slice()
+              : undefined,
+          }
         : null,
       machineInfo: this.machineInfo ? { ...this.machineInfo } : null,
     };
@@ -382,6 +395,7 @@ export class WebBleSession {
     this.lastSampleAtMs = 0;
     this.historyFlushed = false;
     this.brewActed = false;
+    this.cancelRequested = false;
   }
 
   private maybeSampleTelemetry(): void {
@@ -418,17 +432,23 @@ export class WebBleSession {
     this.historyFlushed = true;
     // Final sample at terminal.
     this.maybeSampleTelemetry();
+    const finalOutcome = this.cancelRequested ? "cancelled" : outcome;
     const meta = this.brewMeta;
+    const samplesCopy = this.telemetrySamples.slice();
     this.lastCompletedBrew = {
       recipeName: meta?.recipe_name ?? null,
       recipeRevisionId: meta?.recipe_revision_id ?? null,
+      workflowId: meta?.workflow_id ?? null,
+      beanId: meta?.bean_id ?? null,
+      doseG: meta?.dose_g ?? null,
       kind: meta?.kind ?? null,
-      outcome,
+      outcome: finalOutcome,
       at: new Date().toISOString(),
+      telemetrySamples: samplesCopy,
     };
     try {
       appendLocalHistory({
-        outcome,
+        outcome: finalOutcome,
         source: "web-bluetooth",
         recipe_name: meta?.recipe_name,
         recipe_revision_id: meta?.recipe_revision_id,
@@ -436,7 +456,7 @@ export class WebBleSession {
         kind: meta?.kind ?? "coffee",
         note,
         machine: this.device?.name ?? this.handles?.device.name ?? undefined,
-        telemetry: this.telemetrySamples.slice(),
+        telemetry: samplesCopy,
       });
     } catch {
       /* localStorage full / private mode — never break brew path */
@@ -447,6 +467,7 @@ export class WebBleSession {
   }
 
   private outcomeFromMachineState(): string {
+    if (this.cancelRequested) return "cancelled";
     const s = this.machineState;
     if (s === 0x24 || s === 0x41) return "completed";
     if (s === 0x1f) return "failed";
@@ -888,6 +909,13 @@ export class WebBleSession {
         throw new BleGattError("Connect to the machine before loading.", "not_connected");
       }
     }
+    if (this.phase === "brewing" || this.phase === "starting") {
+      throw new BleGattError(
+        "Cannot load a new recipe while a brew is active.",
+        "brew_active",
+      );
+    }
+    this.cancelRequested = false;
     const targetWater =
       Number(content.water_ml) ||
       content.pours.reduce((s, p) => s + Number(p.ml || 0), 0);
@@ -957,6 +985,13 @@ export class WebBleSession {
         "not_connected",
       );
     }
+    if (this.phase === "brewing" || this.phase === "starting") {
+      throw new BleGattError(
+        "Cannot load a new recipe while a brew is active.",
+        "brew_active",
+      );
+    }
+    this.cancelRequested = false;
     const programmed = (content.pours || []).reduce(
       (s, p) => s + Number(p.ml || 0),
       0,
@@ -1091,6 +1126,7 @@ export class WebBleSession {
   }
 
   async cancelBrew(): Promise<void> {
+    this.cancelRequested = true;
     await this.requireWrite(buildCancel());
     // Wait briefly for idle/terminal then disconnect.
     const deadline = Date.now() + 8000;
