@@ -94,6 +94,7 @@ import {
   extractXpodRecipeFromRecord,
   findBeanByXpodXid,
   normalizeWireXpodXid,
+  xpodRecipeToCoffeeContent,
 } from "../lib/nfcXpod";
 import {
   downloadText,
@@ -985,20 +986,69 @@ export default function Recipes() {
     }
   };
 
+  const findMatchedBeanForXpodRecipe = useCallback(
+    (recipe: RecipeRecord): BeanRecord | null => {
+      const extracted = extractXpodRecipeFromRecord(recipe);
+      if (!extracted) return null;
+      const byXid = findBeanByXpodXid(beans, extracted.xpod_xid);
+      if (byXid) return byXid;
+      return (
+        beans.find((b) => b.xpod_recipe?.name === extracted.xpod_recipe.name) ??
+        null
+      );
+    },
+    [beans],
+  );
+
+  const openXpodBeanBrew = useCallback((bean: BeanRecord) => {
+    if (!bean.xpod_recipe) return;
+    setBrewTarget({
+      recipeRevisionId: `xpod:${bean.bean_id}:rev1`,
+      content: xpodRecipeToCoffeeContent(bean.xpod_recipe),
+      recipeName: bean.xpod_recipe.name,
+      beanId: bean.bean_id,
+      metadata: { executable: false, xpod_xid: bean.xpod_xid },
+      defaultUseXpodCup: true,
+    });
+  }, []);
+
+  const openXpodRecipeBrew = useCallback(
+    (recipe: RecipeRecord, targetContent?: RecipeContent) => {
+      const rev = recipe.latest_revision;
+      const c = targetContent ?? rev?.content;
+      if (!c) return;
+      const matchedBean = findMatchedBeanForXpodRecipe(recipe);
+      setBrewTarget({
+        recipeRevisionId: rev?.revision_id ?? `xpod:${recipe.recipe_id}:rev1`,
+        content: c,
+        recipeName: recipe.name,
+        beanId: matchedBean?.bean_id ?? null,
+        metadata: recipe.metadata,
+        defaultUseXpodCup: true,
+      });
+    },
+    [findMatchedBeanForXpodRecipe],
+  );
+
   const openBrew = (recipe: RecipeRecord, targetContent?: RecipeContent) => {
     const rev = recipe.latest_revision;
     const c = targetContent ?? rev?.content;
     if (!rev || !c) return;
     if (isNonExecutableXpodRecipe(c, recipe.metadata)) {
-      setError(t("brew.xpodNfcOnly"));
+      openXpodRecipeBrew(recipe, c);
       return;
     }
+    const linkedBeanId = recipeBeanId(recipe);
+    const linkedBean = linkedBeanId ? beanIndex.byId.get(linkedBeanId) : null;
     setBrewTarget({
       recipeRevisionId: rev.revision_id,
       content: c,
       recipeName: recipe.name,
-      beanId: recipeBeanId(recipe),
+      beanId: linkedBeanId,
       metadata: recipe.metadata,
+      defaultUseXpodCup: Boolean(
+        linkedBean?.xpod_xid || linkedBean?.xpod_recipe,
+      ),
     });
   };
 
@@ -1146,7 +1196,7 @@ export default function Recipes() {
             </Button>
             <Link
               to="/recipes/edit"
-              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-ink px-3 text-xs font-medium text-paper hover:bg-white/90"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--color-cta-bg)] px-3 text-xs font-medium text-[var(--color-cta-fg)] hover:bg-[var(--color-cta-hover)]"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden />
               {t("recipes.new")}
@@ -1206,6 +1256,7 @@ export default function Recipes() {
           onQuickConsume={handleQuickBeanConsume}
           onLinkRecipe={handleLinkRecipeBean}
           onBrewRecipe={(r) => openBrew(r)}
+          onBrewXpodBean={openXpodBeanBrew}
           onOpenRecipeDetail={(rid) => openDetail(rid)}
         />
       ) : viewMode === "archived" ? (
@@ -1490,10 +1541,21 @@ export default function Recipes() {
                           >
                             <div className="flex flex-wrap items-center gap-2">
                               {cardIsXpod ? (
-                                <StatusPill tone="amber">
-                                  <Radio className="mr-1 h-3 w-3" aria-hidden />
-                                  {t("recipes.xpodNfcBrew")}
-                                </StatusPill>
+                                <>
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    data-testid="card-xpod-brew-btn"
+                                    onClick={() => openXpodRecipeBrew(r, c)}
+                                  >
+                                    <Play size={14} aria-hidden />
+                                    {t("recipes.xpodBrewCup")}
+                                  </Button>
+                                  <StatusPill tone="amber">
+                                    <Radio className="mr-1 h-3 w-3" aria-hidden />
+                                    {t("recipes.xpodNfcBrew")}
+                                  </StatusPill>
+                                </>
                               ) : (
                                 <Button
                                   variant="primary"
@@ -1742,10 +1804,32 @@ export default function Recipes() {
 
                 <div className="relative flex flex-wrap items-center gap-2 pt-1">
                   {detailIsXpod ? (
-                    <StatusPill tone="amber">
-                      <Radio className="mr-1 h-3 w-3" aria-hidden />
-                      {t("recipes.xpodNfcBrew")}
-                    </StatusPill>
+                    <>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        data-testid="detail-xpod-brew-btn"
+                        disabled={beanLinkBusy || xpodBindBusy}
+                        onClick={() => {
+                          setBrewTarget({
+                            recipeRevisionId: latest.revision_id,
+                            content,
+                            recipeName: detail.name,
+                            beanId: detailXpodMatchedBean?.bean_id ?? null,
+                            metadata: detail.metadata,
+                            defaultUseXpodCup: true,
+                          });
+                          closeDetail();
+                        }}
+                      >
+                        <Play className="h-3.5 w-3.5" aria-hidden />
+                        {t("recipes.xpodBrewCup")}
+                      </Button>
+                      <StatusPill tone="amber">
+                        <Radio className="mr-1 h-3 w-3" aria-hidden />
+                        {t("recipes.xpodNfcBrew")}
+                      </StatusPill>
+                    </>
                   ) : (
                     <Button
                       variant="primary"

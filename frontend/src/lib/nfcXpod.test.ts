@@ -10,10 +10,12 @@ import {
   findBeanByXpodXid,
   liveEventToBridgeEvent,
   normalizeWireXpodXid,
+  prepareXpodCupBrewContent,
   reducePassiveBridgeNfc,
   resetPassiveNfcState,
   xpodRecipeToCoffeeContent,
 } from "./nfcXpod.ts";
+import { coffeeContentToProtocol } from "../ble/coffeeRecipe.ts";
 import { defaultCoffeeRecipe, defaultTeaRecipe } from "./recipeDomain.ts";
 import { extractXpodMeta, normaliseCloudRecipe } from "./cloudCatalog.ts";
 
@@ -400,5 +402,268 @@ describe("reducePassiveBridgeNfc (B3/B4/S3 rules)", () => {
       xid: "POD1",
       dedupeKey: "nfc-xpod:inst1:POD1:4",
     });
+  });
+});
+
+describe("prepareXpodCupBrewContent", () => {
+  it("converts real XMC006 (30+120+75=225ml, 3.5ml/s, 120rpm) into executable Omni content while keeping raw xPod blocked", () => {
+    const raw = {
+      ...defaultCoffeeRecipe(),
+      name: "XMC006 花魁",
+      kind: "hot" as const,
+      dripper: "xPod",
+      dose_g: 15,
+      grind: 60,
+      water_ml: 225,
+      hot_water_ml: 225,
+      ratio: 15,
+      pours: [
+        {
+          label: "Bloom",
+          ml: 30,
+          temp_c: 92,
+          pattern: "spiral" as const,
+          vibration: "after" as const,
+          pause_s: 30,
+          rpm: 120,
+          flow_ml_s: 3.5,
+        },
+        {
+          label: "Pour 2",
+          ml: 120,
+          temp_c: 92,
+          pattern: "circular" as const,
+          vibration: "none" as const,
+          pause_s: 15,
+          rpm: 120,
+          flow_ml_s: 3.5,
+        },
+        {
+          label: "Pour 3",
+          ml: 75,
+          temp_c: 90,
+          pattern: "center" as const,
+          vibration: "none" as const,
+          pause_s: 0,
+          rpm: 120,
+          flow_ml_s: 3.5,
+        },
+      ],
+    };
+
+    // Raw dripper="xPod" must remain rejected by coffeeContentToProtocol
+    assert.throws(() => coffeeContentToProtocol(raw), /xPod/i);
+
+    const exec = prepareXpodCupBrewContent(raw);
+    assert.equal(exec.dripper, "Omni");
+    assert.equal(exec.kind, "hot");
+    assert.equal(exec.dose_g, 15);
+    assert.equal(exec.grind, 60);
+    assert.equal(exec.water_ml, 225);
+    assert.equal(exec.hot_water_ml, 225);
+    assert.equal(exec.ratio, 15);
+    assert.deepEqual(
+      exec.pours.map((p) => p.ml),
+      [30, 120, 75],
+    );
+    assert.equal(exec.pours[0]?.flow_ml_s, 3.5);
+    assert.equal(exec.pours[0]?.rpm, 120);
+    assert.equal(exec.pours[1]?.rpm, 120);
+    // Later center pour gets rpm=0
+    assert.equal(exec.pours[2]?.pattern, "center");
+    assert.equal(exec.pours[2]?.rpm, 0);
+
+    const proto = coffeeContentToProtocol(exec);
+    assert.equal(proto.dose, 15);
+    assert.equal(proto.grind, 60);
+    assert.equal(proto.pours.length, 3);
+    assert.deepEqual(
+      proto.pours.map((p) => p.ml),
+      [30, 120, 75],
+    );
+  });
+
+  it("preserves flash-brew kind, ice_g, bypass_ml/temp, and hot_water_ml cleanly", () => {
+    const iced = {
+      ...defaultCoffeeRecipe(),
+      name: "Iced Kenya",
+      kind: "flash-brew" as const,
+      dripper: "xPod",
+      dose_g: 15,
+      grind: 52,
+      ice_g: 100,
+      bypass_ml: 20,
+      bypass_temp_c: "RT" as const,
+      pours: [
+        {
+          ml: 40,
+          temp_c: 93,
+          pattern: "spiral" as const,
+          vibration: "after" as const,
+          pause_s: 25,
+          rpm: 90,
+          flow_ml_s: 3.1,
+        },
+        {
+          ml: 110,
+          temp_c: 93,
+          pattern: "circular" as const,
+          vibration: "none" as const,
+          pause_s: 10,
+          rpm: 90,
+          flow_ml_s: 3.2,
+        },
+      ],
+    };
+
+    const exec = prepareXpodCupBrewContent(iced);
+    assert.equal(exec.dripper, "Omni");
+    assert.equal(exec.kind, "flash-brew");
+    assert.equal(exec.ice_g, 100);
+    assert.equal(exec.bypass_ml, 20);
+    assert.equal(exec.bypass_temp_c, "RT");
+    assert.equal(exec.hot_water_ml, 150);
+    assert.equal(exec.water_ml, 270);
+    assert.equal(exec.ratio, 10);
+    assert.equal(Math.round(exec.dose_g * (exec.ratio ?? 0)), exec.hot_water_ml);
+    assert.ok(coffeeContentToProtocol(exec).bypass_ml === 20);
+  });
+
+  it("auto-splits single pours into 2-5 valid pours each 10..127ml within strict ratio envelope", () => {
+    const base = { ...defaultCoffeeRecipe(), dripper: "xPod" };
+
+    // 150ml @ 12g (1:12.5) -> exact 30/70 split (45 + 105)
+    const s150 = prepareXpodCupBrewContent({
+      ...base,
+      dose_g: 12,
+      pours: [{ ml: 150, temp_c: 92, pattern: "center", pause_s: 10, rpm: 80, flow_ml_s: 3.0 }],
+    });
+    assert.deepEqual(
+      s150.pours.map((p) => p.ml),
+      [45, 105],
+    );
+    assert.equal(s150.pours[0]?.pattern, "spiral");
+    assert.equal(s150.pours[0]?.rpm, 80);
+
+    // 225ml @ 15g (1:15) -> capped p2=127, p1=98, preserves full 225ml
+    const s225 = prepareXpodCupBrewContent({
+      ...base,
+      dose_g: 15,
+      pours: [{ ml: 225, temp_c: 92, pattern: "spiral", pause_s: 10, rpm: 90, flow_ml_s: 3.2 }],
+    });
+    assert.deepEqual(
+      s225.pours.map((p) => p.ml),
+      [98, 127],
+    );
+    assert.equal(s225.water_ml, 225);
+
+    // 300ml @ 15g (1:20) -> 3 pours summing 300, each <= 127
+    const s300 = prepareXpodCupBrewContent({
+      ...base,
+      dose_g: 15,
+      pours: [{ ml: 300, temp_c: 92, pattern: "spiral", pause_s: 0, rpm: 100, flow_ml_s: 3.0 }],
+    });
+    assert.equal(s300.pours.length, 3);
+    assert.equal(s300.water_ml, 300);
+    for (const p of s300.pours) {
+      assert.ok(p.ml >= 10 && p.ml <= 127);
+    }
+
+    // Tiny 12ml @ 5g -> bumped to >= 60ml (1:12)
+    const s12 = prepareXpodCupBrewContent({
+      ...base,
+      dose_g: 5,
+      pours: [{ ml: 12, temp_c: 92, pattern: "spiral", pause_s: 0, rpm: 90, flow_ml_s: 3.0 }],
+    });
+    assert.equal(s12.pours.length, 2);
+    assert.equal(s12.water_ml, 60);
+    for (const p of s12.pours) {
+      assert.ok(p.ml >= 10 && p.ml <= 127);
+    }
+  });
+
+  it("normalizes pour-1 center->spiral, ring->circular, merges >5 pours, and clamps out-of-range fields", () => {
+    const weird = {
+      ...defaultCoffeeRecipe(),
+      name: "  Extreme Pod  ",
+      kind: "flash-brew" as const,
+      dripper: "xPod",
+      dose_g: 25,
+      grind: 90,
+      ice_g: 250,
+      bypass_ml: 150,
+      bypass_temp_c: 99,
+      pours: [
+        { ml: 5, temp_c: 30, pattern: "center" as const, pause_s: -5, rpm: 45, flow_ml_s: 1.2 },
+        { ml: 100, temp_c: "RT" as const, pattern: "ring" as const, pause_s: 120, rpm: 104, flow_ml_s: 3.26 },
+        { ml: 100, temp_c: "BP" as const, pattern: "center" as const, pause_s: 15, rpm: 110, flow_ml_s: 5.0 },
+        { ml: 80, temp_c: 20, pattern: "spiral" as const, pause_s: 10, rpm: 120, flow_ml_s: 3.0 },
+        { ml: 60, temp_c: 98, pattern: "spiral" as const, pause_s: 5, rpm: 120, flow_ml_s: 3.0 },
+        { ml: 90, temp_c: 97, pattern: "spiral" as const, pause_s: 5, rpm: 120, flow_ml_s: 3.0 },
+      ],
+    };
+
+    const exec = prepareXpodCupBrewContent(weird);
+    assert.equal(exec.name, "Extreme Pod");
+    assert.equal(exec.dripper, "Omni");
+    assert.equal(exec.dose_g, 18);
+    assert.equal(exec.grind, 75);
+    assert.ok((exec.ice_g ?? 0) >= 40 && (exec.ice_g ?? 0) <= 180);
+    assert.equal(exec.bypass_ml, 100);
+    assert.equal(exec.bypass_temp_c, 95);
+    assert.equal(exec.pours.length, 5);
+    assert.equal(exec.pours[0]?.pattern, "spiral");
+    assert.equal(exec.pours[0]?.temp_c, 40);
+    assert.equal(exec.pours[0]?.pause_s, 0);
+    assert.equal(exec.pours[0]?.flow_ml_s, 3.0);
+    assert.equal(exec.pours[0]?.rpm, 60);
+    assert.equal(exec.pours[1]?.pattern, "circular");
+    assert.equal(exec.pours[1]?.temp_c, "RT");
+    assert.equal(exec.pours[1]?.pause_s, 60);
+    assert.equal(exec.pours[1]?.flow_ml_s, 3.3);
+    assert.equal(exec.pours[1]?.rpm, 60);
+    assert.equal(exec.pours[2]?.pattern, "center");
+    assert.equal(exec.pours[2]?.temp_c, "BP");
+    assert.equal(exec.pours[2]?.rpm, 0);
+    assert.equal(exec.pours[2]?.flow_ml_s, 3.5);
+    assert.equal(exec.pours[3]?.temp_c, 20);
+    assert.equal(exec.pours[4]?.temp_c, 98);
+    const machineTotal = (exec.hot_water_ml ?? 0) + (exec.bypass_ml ?? 0);
+    assert.ok(machineTotal >= 60 && machineTotal <= 360);
+    assert.equal(exec.water_ml, machineTotal + (exec.ice_g ?? 0));
+    assert.ok(exec.water_ml / exec.dose_g >= 12 && exec.water_ml / exec.dose_g <= 20);
+    assert.equal(Math.round(exec.dose_g * (exec.ratio ?? 0)), exec.hot_water_ml);
+    for (const p of exec.pours) {
+      assert.ok(p.ml >= 10 && p.ml <= 127);
+    }
+
+    // grind === 0 sentinel is preserved
+    const noGrind = prepareXpodCupBrewContent({
+      ...defaultCoffeeRecipe(),
+      dripper: "xPod",
+      dose_g: 2,
+      grind: 0,
+    });
+    assert.equal(noGrind.dose_g, 5);
+    assert.equal(noGrind.grind, 0);
+    assert.equal(coffeeContentToProtocol(noGrind).grind, 0);
+
+    // Multi-pour recipe with a >127ml pour splits cleanly instead of truncating water
+    const longPour = prepareXpodCupBrewContent({
+      ...defaultCoffeeRecipe(),
+      dripper: "xPod",
+      dose_g: 15,
+      grind: 60,
+      pours: [
+        { ml: 45, temp_c: 92, pattern: "spiral", pause_s: 30, rpm: 90, flow_ml_s: 3.0 },
+        { ml: 180, temp_c: 92, pattern: "spiral", pause_s: 0, rpm: 90, flow_ml_s: 3.0 },
+      ],
+    });
+    assert.deepEqual(
+      longPour.pours.map((p) => p.ml),
+      [45, 90, 90],
+    );
+    assert.equal(longPour.water_ml, 225);
+    assert.equal(longPour.hot_water_ml, 225);
   });
 });

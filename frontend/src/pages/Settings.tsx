@@ -19,10 +19,12 @@ import {
   IconButton,
   PageHeader,
   Panel,
+  Segmented,
   Select,
   Spinner,
   StatusPill,
   TextInput,
+  cx,
 } from "../components/ui";
 import { useI18n } from "../i18n/I18nContext";
 import type { Locale } from "../i18n/messages";
@@ -59,11 +61,21 @@ import {
 } from "../lib/xbloomCloud";
 import { useMachine } from "../machine/MachineContext";
 import type { MachineDriver } from "../machine/driver";
+import {
+  markBridgeAutoConnectDecided,
+  readAutoConnectPref,
+  writeAutoConnectPref,
+} from "../lib/machinePrefs";
+import { useTheme, type ThemePreference } from "../theme/ThemeContext";
 
 export default function Settings() {
   const { t, tPhase, tStatus, locale, setLocale, locales, localeLabels } =
     useI18n();
+  const { theme, setTheme } = useTheme();
   const { config, session, mode, logout, refresh } = useAuth();
+  const [autoConnect, setAutoConnect] = useState<boolean>(() =>
+    readAutoConnectPref(),
+  );
   const {
     driver,
     setDriver,
@@ -126,6 +138,7 @@ export default function Settings() {
 
   const disconnectBridge = useCallback(async () => {
     setBridgeBusy(true);
+    markBridgeAutoConnectDecided();
     try {
       await api.disconnect();
       await refreshBridge();
@@ -527,6 +540,22 @@ export default function Settings() {
           <div className="space-y-4">
             <div>
               <p className="mb-2 text-xs font-medium text-ink-muted">
+                {t("theme.label")}
+              </p>
+              <Segmented<ThemePreference>
+                ariaLabel={t("theme.label")}
+                value={theme}
+                onChange={(next) => setTheme(next)}
+                options={[
+                  { value: "light", label: t("theme.light") },
+                  { value: "dark", label: t("theme.dark") },
+                  { value: "system", label: t("theme.system") },
+                ]}
+              />
+            </div>
+
+            <div className="border-t border-line pt-4">
+              <p className="mb-2 text-xs font-medium text-ink-muted">
                 {t("settings.language")}
               </p>
               <div className="flex flex-wrap gap-2">
@@ -541,6 +570,41 @@ export default function Settings() {
                   </Button>
                 ))}
               </div>
+            </div>
+
+            <div className="flex items-start justify-between gap-4 border-t border-line pt-4">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-ink">
+                  {t("settings.autoConnect")}
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-ink-muted">
+                  {t("settings.autoConnectHint")}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoConnect}
+                aria-label={t("settings.autoConnect")}
+                onClick={() => {
+                  const next = !autoConnect;
+                  setAutoConnect(next);
+                  writeAutoConnectPref(next);
+                }}
+                className={cx(
+                  "relative mt-0.5 inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors",
+                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50 focus-visible:ring-offset-2 focus-visible:ring-offset-paper",
+                  autoConnect ? "bg-brand" : "bg-surface-3",
+                )}
+              >
+                <span
+                  aria-hidden
+                  className={cx(
+                    "inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform",
+                    autoConnect ? "translate-x-5" : "translate-x-0.5",
+                  )}
+                />
+              </button>
             </div>
 
             {serverAiModel ? (

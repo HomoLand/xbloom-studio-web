@@ -24,6 +24,7 @@ import {
   type MachineDriver,
 } from "./driver";
 import { isStaticDeploy } from "../lib/deploy";
+import { markBleAutoConnectDecided } from "../lib/machinePrefs";
 
 type MachineContextValue = {
   driver: MachineDriver;
@@ -114,6 +115,7 @@ export function MachineProvider({ children }: { children: ReactNode }) {
       if (driver !== "web-bluetooth") {
         throw new Error("Switch machine driver to Web Bluetooth first.");
       }
+      markBleAutoConnectDecided();
       // Reuses saved pair when possible; forcePicker opens the chooser again.
       await bleSession.connect(opts);
     },
@@ -121,10 +123,12 @@ export function MachineProvider({ children }: { children: ReactNode }) {
   );
 
   const disconnectBle = useCallback(async () => {
+    markBleAutoConnectDecided();
     await bleSession.disconnect();
   }, [bleSession]);
 
   const forgetBleDevice = useCallback(async () => {
+    markBleAutoConnectDecided();
     await bleSession.forgetDevice();
   }, [bleSession]);
 

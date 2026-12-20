@@ -68,7 +68,7 @@ function TempInputField({
   const pillCls = (active: boolean) =>
     `h-9 rounded-xl px-2.5 text-xs font-medium transition-colors ${
       active
-        ? "bg-brand text-paper"
+        ? "bg-brand text-[var(--color-brand-fg)]"
         : "border border-line bg-surface text-ink-muted hover:text-ink"
     }`;
 

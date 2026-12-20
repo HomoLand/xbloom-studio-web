@@ -498,7 +498,7 @@ export default function Design() {
                         alt={img.file.name || `image ${idx + 1}`}
                         className="h-32 w-full object-contain"
                       />
-                      <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-1 bg-ink/70 px-1.5 py-1 text-[10px] text-white">
+                      <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-1 bg-zinc-950/75 px-1.5 py-1 text-[10px] text-white">
                         <span className="truncate">
                           {idx + 1}. {img.file.name || "paste"}
                         </span>
@@ -595,7 +595,7 @@ export default function Design() {
       >
         <div className="space-y-3">
           <p className="text-xs text-ink-muted">{t("design.cameraHint")}</p>
-          <div className="overflow-hidden rounded-md border border-line bg-ink">
+          <div className="overflow-hidden rounded-xl border border-line bg-zinc-950">
             <video
               ref={videoRef}
               className="mx-auto max-h-[60vh] w-full object-contain"

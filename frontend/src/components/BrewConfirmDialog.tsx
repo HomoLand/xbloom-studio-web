@@ -1,13 +1,16 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   api,
   ApiError,
   newRequestId,
   startConfirmationForKind,
+  type CoffeeRecipeContent,
   type RecipeContent,
   type RecipeRevision,
 } from "../api";
+import { prepareXpodCupBrewContent } from "../lib/nfcXpod";
+import { recipeBeanId } from "../lib/beanDomain";
 import {
   isCoffeeContent,
   isNonExecutableXpodRecipe,
@@ -19,7 +22,7 @@ import {
 import { persistWorkflow } from "../lib/workflowStore";
 import { useI18n } from "../i18n/I18nContext";
 import { useMachine } from "../machine/MachineContext";
-import { Alert, Button, Dialog } from "./ui";
+import { Alert, Button, Dialog, cx } from "./ui";
 import { RecipeCard } from "./RecipeCard";
 
 export type BrewTarget = {
@@ -29,6 +32,7 @@ export type BrewTarget = {
   recipeName?: string;
   beanId?: string | null;
   metadata?: Record<string, unknown> | null;
+  defaultUseXpodCup?: boolean;
 };
 
 type Props = {
@@ -58,14 +62,48 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
    */
   const [blockMutation, setBlockMutation] = useState(false);
   const [loadedWorkflowId, setLoadedWorkflowId] = useState<string | null>(null);
+  const [useXpodCup, setUseXpodCup] = useState(false);
+  /** When an xPod cup brew starts from a grind===0 recipe, let user choose whole-bean grind (default 60) vs pre-ground. */
+  const [xpodGrindMode, setXpodGrindMode] = useState<"grind" | "preground">("grind");
+  const [xpodGrindValue, setXpodGrindValue] = useState(60);
 
   const content = target?.content ?? null;
+  const isCoffee = content != null && isCoffeeContent(content);
   const nonExecutableXpod = isNonExecutableXpodRecipe(content, target?.metadata);
+  const xpodBlocked = nonExecutableXpod && !(isCoffee && useXpodCup);
+  const sourceGrindIsZero = isCoffee && content.grind === 0;
+  const useXpodOverride = isCoffee && useXpodCup;
+  const xpodGrindOverrideActive =
+    useXpodOverride && sourceGrindIsZero && xpodGrindMode === "grind";
+  const effectivePreparedContent: RecipeContent | null = useMemo(() => {
+    if (!content) return null;
+    if (!isCoffeeContent(content) || !useXpodCup) return content;
+    const base: CoffeeRecipeContent =
+      content.grind === 0 && xpodGrindMode === "grind"
+        ? {
+            ...content,
+            grind: Math.min(75, Math.max(35, Math.round(xpodGrindValue || 60))),
+          }
+        : content;
+    return prepareXpodCupBrewContent(base);
+  }, [content, useXpodCup, xpodGrindMode, xpodGrindValue]);
+  const isEffectivePreground =
+    effectivePreparedContent != null &&
+    isCoffeeContent(effectivePreparedContent) &&
+    effectivePreparedContent.grind === 0;
   const kind = content ? storageKindOf(content) : "coffee";
   const name =
     target?.recipeName ||
     (content ? recipeDisplayName(content) : "Recipe");
   const webBle = driver === "web-bluetooth";
+
+  useEffect(() => {
+    if (open) {
+      setUseXpodCup(Boolean(target?.defaultUseXpodCup));
+      setXpodGrindMode("grind");
+      setXpodGrindValue(60);
+    }
+  }, [open, target?.recipeRevisionId, target?.defaultUseXpodCup]);
 
   const reset = () => {
     setBusy(null);
@@ -74,6 +112,9 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
     setUncertain(false);
     setBlockMutation(false);
     setLoadedWorkflowId(null);
+    setUseXpodCup(false);
+    setXpodGrindMode("grind");
+    setXpodGrindValue(60);
   };
 
   const handleClose = () => {
@@ -85,8 +126,8 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
 
   const brewWebBluetooth = async () => {
     if (!target || !content) return;
-    if (nonExecutableXpod) {
-      setError(t("brew.xpodNfcOnly"));
+    if (xpodBlocked) {
+      setError(t("brew.xpodCheckRequired"));
       return;
     }
     if (!isCoffeeContent(content) && !isTeaContent(content)) {
@@ -94,18 +135,20 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
       return;
     }
 
+    const execContent: RecipeContent = effectivePreparedContent ?? content;
+
     setError(null);
     setRecovery(null);
     setUncertain(false);
     setBlockMutation(false);
 
     const buildBleJournal = (wfId: string) => ({
-      recipe_name: target.recipeName ?? recipeDisplayName(content),
+      recipe_name: target.recipeName ?? recipeDisplayName(execContent),
       recipe_revision_id: target.recipeRevisionId,
       workflow_id: wfId,
       bean_id: target.beanId ?? null,
-      dose_g: isCoffeeContent(content) ? content.dose_g : null,
-      kind: isTeaContent(content) ? "tea" : content.kind,
+      dose_g: isCoffeeContent(execContent) ? execContent.dose_g : null,
+      kind: isTeaContent(execContent) ? "tea" : execContent.kind,
     });
 
     const beverage = kind;
@@ -131,12 +174,12 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
       if (!workflowId) {
         setBusy("load");
         workflowId = newRequestId("webble");
-        if (isTeaContent(content)) {
-          await bleSession.loadTea(content, {
+        if (isTeaContent(execContent)) {
+          await bleSession.loadTea(execContent, {
             journal: buildBleJournal(workflowId),
           });
         } else {
-          await bleSession.loadCoffee(content, {
+          await bleSession.loadCoffee(execContent, {
             journal: buildBleJournal(workflowId),
           });
         }
@@ -147,7 +190,7 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
       }
 
       setBusy("start");
-      if (isTeaContent(content)) {
+      if (isTeaContent(execContent)) {
         await bleSession.startTea();
       } else {
         await bleSession.startBrew();
@@ -166,8 +209,13 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
   /**
    * Browser-local synthetic ids (localStorage recipes) are not in host SQLite.
    * Bridge load only accepts durable revision ids — upsert content first.
+   * Reuse an existing executable host revision whenever possible to avoid
+   * creating duplicate recipes on repeated xPod cup brews.
    */
-  const ensureBridgeRevisionId = async (): Promise<string> => {
+  const ensureBridgeRevisionId = async (
+    execContent: RecipeContent,
+    forceCreateForXpodCup: boolean,
+  ): Promise<string> => {
     const rev = target?.recipeRevisionId?.trim() || "";
     const looksLocal =
       !rev ||
@@ -177,18 +225,97 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
       rev.startsWith("cloud:") ||
       rev.startsWith("local:") ||
       rev.startsWith("official:") ||
-      rev.startsWith("starter:");
-    if (!looksLocal) return rev;
+      rev.startsWith("starter:") ||
+      rev.startsWith("xpod:");
+    // Existing executable host recipe (e.g. already dripper="Omni" & linked to bean):
+    // reuse its revision directly unless grind=0 was overridden or original was non-executable xPod.
+    if (!looksLocal && !nonExecutableXpod && !xpodGrindOverrideActive) {
+      return rev;
+    }
     if (!content) throw new Error(t("brew.noTarget"));
+
+    // Deduplicate: if an identical non-archived host recipe already exists (matching
+    // ALL wire-executed fields including bypass_temp_c, pour vibration, and bean scope), reuse it!
+    if (isCoffeeContent(execContent)) {
+      const normTemp = (v: unknown): number | null => {
+        if (v === "RT") return 20;
+        if (v === "BP") return 98;
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.round(n) : null;
+      };
+      const coffeeSignature = (c: CoffeeRecipeContent): string =>
+        JSON.stringify({
+          kind: c.kind,
+          dose_g: c.dose_g,
+          grind: c.grind,
+          bypass_ml: c.bypass_ml ?? 0,
+          bypass_temp_c:
+            (c.bypass_ml ?? 0) > 0 ? normTemp(c.bypass_temp_c) : null,
+          ice_g: c.ice_g ?? 0,
+          pours: c.pours.map((p) => [
+            p.ml,
+            normTemp(p.temp_c),
+            p.pattern,
+            p.vibration ?? "none",
+            p.pause_s,
+            p.rpm,
+            p.flow_ml_s,
+          ]),
+        });
+      try {
+        const found = await api.listRecipes({ query: name, limit: 20 });
+        const execSig = coffeeSignature(execContent);
+        const targetBeanId = target?.beanId ?? null;
+        for (const rec of found.recipes ?? []) {
+          if (rec.archived) continue;
+          const c = rec.latest_revision?.content;
+          if (!c || !isCoffeeContent(c)) continue;
+          if (c.dripper && !c.dripper.toLowerCase().includes("omni")) continue;
+          const recBeanId = recipeBeanId(rec);
+          // Strict bean-scope guard: never steal another bean's recipe or attach a bean to an unbound brew.
+          if (targetBeanId) {
+            if (recBeanId && recBeanId !== targetBeanId) continue;
+          } else if (recBeanId) {
+            continue;
+          }
+          if (
+            coffeeSignature(c) === execSig &&
+            rec.latest_revision?.revision_id
+          ) {
+            if (forceCreateForXpodCup && targetBeanId && !recBeanId) {
+              try {
+                await api.setRecipeBean(rec.recipe_id, targetBeanId);
+              } catch {
+                /* best-effort */
+              }
+            }
+            return rec.latest_revision.revision_id;
+          }
+        }
+      } catch {
+        /* fall through to create */
+      }
+    }
+
     const created = await api.createRecipe({
-      content,
+      content: execContent,
       name: name,
       provenance: {
-        source: "web-local-bridge-brew",
+        source: forceCreateForXpodCup
+          ? "web-xpod-cup-brew"
+          : "web-local-bridge-brew",
         local_recipe_id:
           rev.replace(/:rev1$/, "") || target?.recipeRevisionId || null,
       },
     });
+    const createdRecipeId = created.recipe?.recipe_id;
+    if (forceCreateForXpodCup && target?.beanId && createdRecipeId) {
+      try {
+        await api.setRecipeBean(createdRecipeId, target.beanId);
+      } catch {
+        // Best-effort so Bridge completion auto-deducts -1 pack/dose.
+      }
+    }
     const id =
       created.revision?.revision_id ||
       created.recipe?.latest_revision?.revision_id;
@@ -201,15 +328,17 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
   };
 
   const brew = async () => {
-    if (!target) return;
-    if (nonExecutableXpod) {
-      setError(t("brew.xpodNfcOnly"));
+    if (!target || !content) return;
+    if (xpodBlocked) {
+      setError(t("brew.xpodCheckRequired"));
       return;
     }
     if (webBle) {
       await brewWebBluetooth();
       return;
     }
+
+    const execContent: RecipeContent = effectivePreparedContent ?? content;
 
     setError(null);
     setRecovery(null);
@@ -226,7 +355,10 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
       // Fresh request_id for this explicit user mutation (no auto transport retry).
       const loadRequestId = newRequestId("load");
       try {
-        const revisionId = await ensureBridgeRevisionId();
+        const revisionId = await ensureBridgeRevisionId(
+          execContent,
+          useXpodOverride,
+        );
         const loadBody = {
           recipe_revision_id: revisionId,
           request_id: loadRequestId,
@@ -348,12 +480,115 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
           </div>
         ) : null}
 
-        <RecipeCard content={content} name={name} />
+        <RecipeCard
+          content={effectivePreparedContent ?? content}
+          name={name}
+          compact
+        />
 
-        {nonExecutableXpod ? (
+        {isCoffee ? (
+          <div
+            className={cx(
+              "rounded-xl border p-3 transition-colors",
+              useXpodCup
+                ? "border-brand/50 bg-brand/10"
+                : "border-line bg-surface-2 hover:bg-surface-3/60",
+              (!!busy || Boolean(loadedWorkflowId)) && "opacity-70",
+            )}
+          >
+            <label
+              className={cx(
+                "flex items-start gap-2.5",
+                !!busy || Boolean(loadedWorkflowId)
+                  ? "cursor-not-allowed"
+                  : "cursor-pointer",
+              )}
+            >
+              <input
+                type="checkbox"
+                data-testid="brew-use-xpod-cup-checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-[var(--color-brand)] disabled:cursor-not-allowed"
+                checked={useXpodCup}
+                disabled={!!busy || Boolean(loadedWorkflowId)}
+                onChange={(e) => setUseXpodCup(e.target.checked)}
+              />
+              <div className="min-w-0 space-y-1.5">
+                <span className="block text-sm font-medium text-ink">
+                  {t("brew.useXpodCupLabel")}
+                </span>
+                {useXpodCup ? (
+                  <div className="space-y-1 text-xs leading-relaxed">
+                    <p className="text-ink-muted">
+                      {isEffectivePreground
+                        ? t("brew.useXpodCupStepsPreground")
+                        : t("brew.useXpodCupSteps")}
+                    </p>
+                    <p className="text-accent-amber">{t("brew.useXpodCupNote")}</p>
+                  </div>
+                ) : null}
+              </div>
+            </label>
+            {useXpodCup && sourceGrindIsZero ? (
+              <div className="mt-2.5 space-y-2 border-t border-line/70 pt-2.5 pl-6 text-xs">
+                <p className="text-ink-muted">{t("brew.xpodGrindZeroHint")}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!!busy || Boolean(loadedWorkflowId)}
+                    onClick={() => setXpodGrindMode("grind")}
+                    className={cx(
+                      "rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
+                      xpodGrindMode === "grind"
+                        ? "bg-brand text-[var(--color-brand-fg)]"
+                        : "border border-line bg-surface text-ink-muted hover:text-ink",
+                    )}
+                  >
+                    {t("brew.xpodGrindWholeBean")}
+                  </button>
+                  {xpodGrindMode === "grind" ? (
+                    <input
+                      type="number"
+                      min={35}
+                      max={75}
+                      step={1}
+                      aria-label={t("brew.xpodGrindWholeBean")}
+                      disabled={!!busy || Boolean(loadedWorkflowId)}
+                      value={xpodGrindValue}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n)) setXpodGrindValue(Math.round(n));
+                      }}
+                      onBlur={() =>
+                        setXpodGrindValue((v) =>
+                          Math.min(75, Math.max(35, Math.round(v || 60))),
+                        )
+                      }
+                      className="h-7 w-16 rounded-lg border border-line bg-surface px-2 text-center text-xs tabular-nums text-ink focus:border-brand focus:outline-none"
+                    />
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={!!busy || Boolean(loadedWorkflowId)}
+                    onClick={() => setXpodGrindMode("preground")}
+                    className={cx(
+                      "rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
+                      xpodGrindMode === "preground"
+                        ? "bg-[var(--color-cta-bg)] text-[var(--color-cta-fg)]"
+                        : "border border-line bg-surface text-ink-muted hover:text-ink",
+                    )}
+                  >
+                    {t("brew.xpodGrindSkipPreground")}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {xpodBlocked ? (
           <Alert tone="amber">
             <div className="text-xs leading-relaxed">
-              {t("brew.xpodNfcOnly")}
+              {t("brew.xpodCheckRequired")}
             </div>
           </Alert>
         ) : null}
@@ -390,9 +625,9 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
           {!blockMutation ? (
             <Button
               variant="danger"
-              className="border-transparent bg-accent-red text-paper hover:brightness-110 active:brightness-95"
+              className="border-transparent bg-accent-red text-[var(--color-brand-fg)] hover:brightness-110 active:brightness-95"
               onClick={() => void brew()}
-              disabled={!!busy || nonExecutableXpod}
+              disabled={!!busy || xpodBlocked}
             >
               {busy === "load"
                 ? t("brew.loading")

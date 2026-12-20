@@ -215,7 +215,7 @@ export default function Tools() {
                   onClick={() => setRoomTemp((v) => !v)}
                   className={`h-9 rounded-xl px-2 text-xs font-medium transition-colors ${
                     roomTemp
-                      ? "bg-brand text-paper"
+                      ? "bg-brand text-[var(--color-brand-fg)]"
                       : "border border-line bg-surface text-ink-muted hover:text-ink"
                   }`}
                 >

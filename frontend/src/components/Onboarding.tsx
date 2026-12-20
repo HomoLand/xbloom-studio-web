@@ -44,14 +44,14 @@ export function Onboarding() {
     <div className="fixed inset-0 z-[60] flex items-end justify-center p-3 sm:items-center">
       <button
         type="button"
-        className="absolute inset-0 bg-black/60 backdrop-blur-[2px]"
+        className="absolute inset-0 bg-[var(--color-scrim)] backdrop-blur-sm"
         aria-label="Close"
         onClick={dismiss}
       />
       <div
         role="dialog"
         aria-modal="true"
-        className="relative z-10 w-full max-w-md rounded-2xl border border-line bg-surface p-5 shadow-2xl"
+        className="relative z-10 w-full max-w-md rounded-2xl border border-line bg-surface p-5 shadow-[var(--shadow-stage)]"
       >
         <div className="mb-3 flex items-start justify-between gap-2">
           <div>
@@ -111,7 +111,7 @@ export function Onboarding() {
           <Link
             to="/recipes"
             onClick={dismiss}
-            className="inline-flex h-8 items-center rounded-full bg-ink px-3 text-xs font-medium text-paper hover:bg-white/90"
+            className="inline-flex h-8 items-center rounded-full bg-[var(--color-cta-bg)] px-3 text-xs font-medium text-[var(--color-cta-fg)] hover:bg-[var(--color-cta-hover)]"
           >
             {t("onboarding.goRecipes")}
           </Link>

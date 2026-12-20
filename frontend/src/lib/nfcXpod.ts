@@ -12,6 +12,7 @@ import type {
   LiveBridgeEvent,
   PourPattern,
   RecipeRecord,
+  TempValue,
   Vibration,
   XpodPourMeta,
   XpodRecipeMeta,
@@ -242,6 +243,361 @@ export function xpodRecipeToCoffeeContent(
     note: recipe.note ?? "",
     pours,
   };
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = asFiniteNumber(value);
+  if (n == null) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function normalizeExecTemp(value: unknown, fallback: TempValue = 92): TempValue {
+  if (value === "RT" || value === "BP") return value;
+  const n = asFiniteNumber(value);
+  if (n == null) return fallback;
+  const rounded = Math.round(n);
+  if (rounded === ROOM_TEMP_C || rounded === BOILING_POINT_C) return rounded;
+  return Math.min(95, Math.max(40, rounded));
+}
+
+function normalizeExecFlow(value: unknown): number {
+  const n = asFiniteNumber(value);
+  if (n == null) return 3.0;
+  const clamped = Math.min(3.5, Math.max(3.0, Math.round(n * 10) / 10));
+  return Math.round(clamped * 10) / 10;
+}
+
+function normalizeExecPattern(
+  raw: unknown,
+  isFirstPour: boolean,
+): "spiral" | "circular" | "center" {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "spiral";
+  const mapped = s === "ring" ? "circular" : s;
+  const pattern: "spiral" | "circular" | "center" =
+    mapped === "circular" || mapped === "center" || mapped === "spiral"
+      ? mapped
+      : "spiral";
+  if (isFirstPour && pattern === "center") return "spiral";
+  return pattern;
+}
+
+function normalizeExecVibration(raw: unknown): Vibration {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "none";
+  return VALID_VIBRATIONS.has(s as Vibration) ? (s as Vibration) : "none";
+}
+
+function normalizeSharedRpm(
+  pours: Array<{ pattern: "spiral" | "circular" | "center"; rawRpm: unknown }>,
+): number {
+  const firstNonCenter = pours.find(
+    (p) => p.pattern !== "center" && (asFiniteNumber(p.rawRpm) ?? 0) > 0,
+  );
+  const candidate =
+    firstNonCenter ?? pours.find((p) => (asFiniteNumber(p.rawRpm) ?? 0) > 0);
+  const n = asFiniteNumber(candidate?.rawRpm);
+  if (n == null || n <= 0) return 90;
+  const snapped = Math.round(n / 10) * 10;
+  return Math.min(120, Math.max(60, snapped));
+}
+
+function splitSinglePour(single: CoffeePour): CoffeePour[] {
+  const rawTotal = asFiniteNumber(single.ml) ?? 225;
+  const targetTotal = Math.min(360, Math.max(20, Math.round(rawTotal)));
+  if (targetTotal <= 254) {
+    let p1 = Math.max(10, Math.round(targetTotal * 0.3));
+    let p2 = targetTotal - p1;
+    if (p2 > 127) {
+      p2 = 127;
+      p1 = Math.min(127, Math.max(10, targetTotal - p2));
+    } else if (p2 < 10) {
+      p2 = 10;
+      p1 = Math.max(10, targetTotal - p2);
+    }
+    return [
+      { ...single, ml: p1 },
+      { ...single, ml: p2 },
+    ];
+  }
+  const count = Math.min(5, Math.ceil(targetTotal / 127));
+  const maxTail = (count - 1) * 127;
+  const firstCandidate = Math.min(127, Math.max(10, Math.round(targetTotal * 0.3)));
+  const useBloomSplit = targetTotal - firstCandidate <= maxTail;
+  const out: CoffeePour[] = [];
+  if (useBloomSplit) {
+    out.push({ ...single, ml: firstCandidate });
+    let rem = targetTotal - firstCandidate;
+    for (let i = 1; i < count; i++) {
+      const left = count - i;
+      const chunk = i === count - 1 ? rem : Math.round(rem / left);
+      const ml = Math.min(127, Math.max(10, chunk));
+      out.push({ ...single, ml });
+      rem -= ml;
+    }
+  } else {
+    let rem = targetTotal;
+    for (let i = 0; i < count; i++) {
+      const left = count - i;
+      const chunk = i === count - 1 ? rem : Math.round(rem / left);
+      const ml = Math.min(127, Math.max(10, chunk));
+      out.push({ ...single, ml });
+      rem -= ml;
+    }
+  }
+  return out;
+}
+
+/**
+ * Convert any coffee recipe (official xPod or custom hot/iced) into
+ * strict_validate-compatible Studio executable content for brewing with an
+ * empty xPod cup in the holder after pouring beans into the top grinder hopper.
+ */
+export function prepareXpodCupBrewContent(
+  content: CoffeeRecipeContent,
+): CoffeeRecipeContent {
+  const kind = content.kind === "flash-brew" ? "flash-brew" : "hot";
+  const name =
+    typeof content.name === "string" && content.name.trim()
+      ? content.name.trim()
+      : "xPod Brew";
+  const dose_g = clampInt(content.dose_g, 5, 18, 15);
+  const rawGrind = asFiniteNumber(content.grind);
+  const grind =
+    rawGrind === 0 ? 0 : clampInt(rawGrind, 35, 75, 60);
+
+  const rawBypass = asFiniteNumber(content.bypass_ml);
+  const bypassMl =
+    rawBypass != null && rawBypass > 0
+      ? Math.min(100, Math.max(5, Math.round(rawBypass)))
+      : 0;
+
+  const validSourcePours = (content.pours ?? []).filter(
+    (p) => (asFiniteNumber(p?.ml) ?? 0) > 0,
+  );
+
+  let rawList: CoffeePour[];
+  if (validSourcePours.length === 0) {
+    rawList = [
+      {
+        label: "Bloom",
+        ml: 45,
+        temp_c: 92,
+        pattern: "spiral",
+        vibration: "after",
+        pause_s: 30,
+        rpm: 90,
+        flow_ml_s: 3.0,
+      },
+      {
+        label: "Pour 2",
+        ml: 90,
+        temp_c: 92,
+        pattern: "spiral",
+        vibration: "none",
+        pause_s: 10,
+        rpm: 90,
+        flow_ml_s: 3.0,
+      },
+      {
+        label: "Pour 3",
+        ml: 90,
+        temp_c: 92,
+        pattern: "spiral",
+        vibration: "none",
+        pause_s: 0,
+        rpm: 90,
+        flow_ml_s: 3.0,
+      },
+    ];
+  } else if (validSourcePours.length === 1) {
+    rawList = splitSinglePour(validSourcePours[0]!);
+  } else {
+    // Expand any pour >127ml into <=127ml chunks (up to 5 total pours) so water isn't truncated.
+    const expanded: CoffeePour[] = [];
+    for (const p of validSourcePours) {
+      const ml = Math.round(asFiniteNumber(p.ml) ?? 45);
+      if (ml > 127 && expanded.length < 4) {
+        const chunks = Math.min(5 - expanded.length, Math.ceil(ml / 127));
+        let rem = ml;
+        for (let k = 0; k < chunks; k++) {
+          const left = chunks - k;
+          const part = k === chunks - 1 ? rem : Math.round(rem / left);
+          const chunkMl = Math.min(127, Math.max(10, part));
+          expanded.push({
+            ...p,
+            ml: chunkMl,
+            pause_s: k === chunks - 1 ? p.pause_s : 0,
+          });
+          rem -= chunkMl;
+        }
+      } else {
+        expanded.push(p);
+      }
+    }
+    if (expanded.length > 5) {
+      const head = expanded.slice(0, 4);
+      const tail = expanded.slice(4);
+      const tailSum = tail.reduce(
+        (sum, p) => sum + (asFiniteNumber(p.ml) ?? 0),
+        0,
+      );
+      const mergedTail: CoffeePour = {
+        ...tail[0]!,
+        ml: Math.min(127, Math.max(10, Math.round(tailSum))),
+      };
+      rawList = [...head, mergedTail];
+    } else {
+      rawList = expanded;
+    }
+  }
+
+  const prelim = rawList.map((p, idx) => {
+    const pattern = normalizeExecPattern(p.pattern, idx === 0);
+    return {
+      label: typeof p.label === "string" && p.label.trim() ? p.label.trim().slice(0, 80) : undefined,
+      ml: clampInt(p.ml, 10, 127, 45),
+      temp_c: normalizeExecTemp(p.temp_c, 92),
+      pattern,
+      vibration: normalizeExecVibration(p.vibration),
+      pause_s: clampInt(p.pause_s, 0, 60, 0),
+      flow_ml_s: normalizeExecFlow(p.flow_ml_s),
+      rawRpm: p.rpm,
+    };
+  });
+
+  const sharedRpm = normalizeSharedRpm(prelim);
+  const pours: CoffeePour[] = prelim.map((p) => {
+    const out: CoffeePour = {
+      ml: p.ml,
+      temp_c: p.temp_c,
+      pattern: p.pattern,
+      vibration: p.vibration,
+      pause_s: p.pause_s,
+      rpm: p.pattern === "center" ? 0 : sharedRpm,
+      flow_ml_s: p.flow_ml_s,
+    };
+    if (p.label) out.label = p.label;
+    return out;
+  });
+
+  // Align bypass, poursTotal, ice_g, water_ml, and ratio with core Recipe.validate() + strict_validate().
+  let effectiveBypass = bypassMl;
+  if (effectiveBypass > 0) {
+    const maxMachineCap =
+      kind === "flash-brew"
+        ? Math.min(360, 20 * dose_g - 40)
+        : Math.min(360, 20 * dose_g);
+    const minHotForBypass = Math.max(20, 8 * dose_g);
+    const maxAllowedBypass = Math.max(0, maxMachineCap - minHotForBypass);
+    effectiveBypass = Math.min(effectiveBypass, maxAllowedBypass);
+    if (effectiveBypass < 5) effectiveBypass = 0;
+  }
+
+  const minPoursTotal =
+    kind === "flash-brew"
+      ? Math.max(
+          60 - effectiveBypass,
+          8 * dose_g,
+          12 * dose_g - 180 - effectiveBypass,
+          pours.length * 10,
+        )
+      : Math.max(
+          60 - effectiveBypass,
+          effectiveBypass > 0 ? 8 * dose_g : 12 * dose_g,
+          12 * dose_g - effectiveBypass,
+          pours.length * 10,
+        );
+  const maxPoursTarget =
+    kind === "flash-brew"
+      ? Math.min(
+          14 * dose_g,
+          360 - effectiveBypass,
+          20 * dose_g - 40 - effectiveBypass,
+        )
+      : Math.min(20 * dose_g - effectiveBypass, 360 - effectiveBypass);
+
+  // If existing pour count cannot hold minPoursTotal at <=127ml/pour, append pours (up to 5).
+  while (pours.length < 5 && pours.length * 127 < minPoursTotal) {
+    const template = pours[pours.length - 1]!;
+    pours.push({ ...template, ml: 10, pause_s: 0 });
+  }
+  const maxPoursTotal = Math.max(
+    minPoursTotal,
+    Math.min(maxPoursTarget, pours.length * 127),
+  );
+
+  let poursTotal = pours.reduce((sum, p) => sum + p.ml, 0);
+  if (poursTotal < minPoursTotal) {
+    let deficit = minPoursTotal - poursTotal;
+    for (let i = pours.length - 1; i >= 0 && deficit > 0; i--) {
+      const add = Math.min(deficit, 127 - pours[i]!.ml);
+      if (add > 0) {
+        pours[i]!.ml += add;
+        deficit -= add;
+      }
+    }
+    poursTotal = pours.reduce((sum, p) => sum + p.ml, 0);
+  }
+  if (poursTotal > maxPoursTotal) {
+    let excess = poursTotal - maxPoursTotal;
+    for (let i = pours.length - 1; i >= 0 && excess > 0; i--) {
+      const cut = Math.min(excess, pours[i]!.ml - 10);
+      if (cut > 0) {
+        pours[i]!.ml -= cut;
+        excess -= cut;
+      }
+    }
+    poursTotal = pours.reduce((sum, p) => sum + p.ml, 0);
+  }
+
+  // Core Recipe.validate() asserts round(dose_g * ratio) === sum(pours.ml).
+  // Rounding to 2 decimal places guarantees |dose_g * ratio - poursTotal| <= 0.09 < 0.5 for dose_g <= 18.
+  const ratio = Math.round((poursTotal / dose_g) * 100) / 100;
+
+  let iceG: number | undefined;
+  if (kind === "flash-brew") {
+    const machineTotal = poursTotal + effectiveBypass;
+    const minIce = Math.max(40, 12 * dose_g - machineTotal);
+    const maxIce = Math.min(180, 20 * dose_g - machineTotal);
+    const rawIce = asFiniteNumber(content.ice_g);
+    const desiredIce =
+      rawIce != null && rawIce > 0
+        ? Math.round(rawIce)
+        : Math.round(dose_g * 5.5);
+    iceG = Math.min(maxIce, Math.max(minIce, desiredIce));
+  }
+
+  const water_ml =
+    kind === "flash-brew"
+      ? poursTotal + effectiveBypass + (iceG ?? 0)
+      : poursTotal + effectiveBypass;
+
+  const result: CoffeeRecipeContent = {
+    name,
+    kind,
+    dripper: "Omni",
+    dose_g,
+    grind,
+    ratio,
+    water_ml,
+    hot_water_ml: poursTotal,
+    pours,
+  };
+
+  if (effectiveBypass > 0) {
+    result.bypass_ml = effectiveBypass;
+    result.bypass_temp_c = normalizeExecTemp(content.bypass_temp_c, "RT");
+  }
+  if (kind === "flash-brew" && iceG != null) {
+    result.ice_g = iceG;
+  }
+  if (typeof content.time === "string" && content.time.trim()) {
+    result.time = content.time.trim().slice(0, 40);
+  }
+  if (typeof content.note === "string") {
+    result.note = content.note.slice(0, 500);
+  }
+
+  return result;
 }
 
 /** Find a bean whose normalized wire xpod_xid matches the given XID. */

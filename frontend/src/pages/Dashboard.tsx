@@ -68,6 +68,13 @@ import {
 import { classifyOperationalError } from "../lib/apiErrors";
 import { useI18n } from "../i18n/I18nContext";
 import {
+  hasBleAutoConnectDecided,
+  hasBridgeAutoConnectDecided,
+  markBleAutoConnectDecided,
+  markBridgeAutoConnectDecided,
+  readAutoConnectPref,
+} from "../lib/machinePrefs";
+import {
   findLocalRecipeForRebrew,
   toLatestRevision,
   toRecipeRecord,
@@ -122,6 +129,9 @@ type EventsPollOpts = {
   rearmGap?: boolean;
 };
 
+let autoConnectCooldownUntil = 0;
+const AUTO_CONNECT_COOLDOWN_MS = 60_000;
+
 export default function Dashboard() {
   const { t, tPhase, tStatus, tMachineOrPhase } = useI18n();
   const {
@@ -167,6 +177,12 @@ export default function Dashboard() {
   const [ackedActiveId, setAckedActiveId] = useState<string | null>(null);
   const [beans, setBeans] = useState<BeanRecord[]>([]);
   const [nfcListenBusy, setNfcListenBusy] = useState<"connect" | null>(null);
+  const [autoConnectState, setAutoConnectState] = useState<
+    "idle" | "connecting" | "sleeping"
+  >("idle");
+  const [dismissedSummaryWorkflowId, setDismissedSummaryWorkflowId] = useState<
+    string | null
+  >(null);
   const [passiveNfc, setPassiveNfc] = useState<PassiveNfcState>(() =>
     resetPassiveNfcState(),
   );
@@ -221,9 +237,15 @@ export default function Dashboard() {
 
   const summary = useMemo(() => readWorkflowSummary(bridge), [bridge]);
   const recovery = useMemo(() => readRecoveryState(bridge), [bridge]);
+  const storedBridgeWorkflowId =
+    stored?.workflowId &&
+    !stored.workflowId.startsWith("webble_") &&
+    !stored.workflowId.startsWith("webble:")
+      ? stored.workflowId
+      : null;
   const trackedId = useMemo(
-    () => selectTrackedWorkflowId(bridge, stored?.workflowId ?? null),
-    [bridge, stored],
+    () => selectTrackedWorkflowId(bridge, storedBridgeWorkflowId),
+    [bridge, storedBridgeWorkflowId],
   );
   const phase = useMemo(
     () => normalizePhase(bridge, summary),
@@ -236,10 +258,10 @@ export default function Dashboard() {
     () =>
       resolveControlWorkflowId(
         bridge,
-        stored?.workflowId ?? trackedId ?? null,
+        storedBridgeWorkflowId ?? trackedId ?? null,
         ackedActiveId,
       ),
-    [bridge, stored, trackedId, ackedActiveId],
+    [bridge, storedBridgeWorkflowId, trackedId, ackedActiveId],
   );
 
   const terminalEvent = useMemo(
@@ -860,12 +882,14 @@ export default function Dashboard() {
     );
   }, [completed, bleSnapshot.telemetrySamples]);
   const handleBleReleaseClick = useCallback(() => {
+    markBleAutoConnectDecided();
     void disconnectBle().catch((e) =>
       setActionError(e instanceof Error ? e.message : String(e)),
     );
   }, [disconnectBle]);
 
   const handleInlineBleConnect = useCallback(() => {
+    markBleAutoConnectDecided();
     setActionError(null);
     setActionGuidance(null);
     setDriver("web-bluetooth");
@@ -1123,15 +1147,131 @@ export default function Dashboard() {
     setActionError(null);
     setActionGuidance(null);
     setNfcListenBusy("connect");
+    setAutoConnectState("connecting");
     try {
       await api.connect();
       await pollStatus({ clearStickyBusy: true });
+      if (!stopPollsRef.current) setAutoConnectState("idle");
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : String(e));
+      const c = classifyOperationalError(e, {
+        context: "Bridge connect",
+        knownWorkflowId: trackedRef.current ?? undefined,
+      });
+      if (c.authExpired) {
+        authStoppedRef.current = true;
+        if (!stopPollsRef.current) {
+          setAutoConnectState("idle");
+          setActionError(c.message);
+          setActionGuidance(c.action);
+        }
+      } else if (c.stickyBusy) {
+        if (!stopPollsRef.current) {
+          setAutoConnectState("idle");
+          setBusyExternalBanner(c.message);
+          setActionGuidance(c.action);
+        }
+      } else if (bridgeRef.current?.running === false) {
+        if (!stopPollsRef.current) {
+          setAutoConnectState("idle");
+          setActionError(c.message);
+          setActionGuidance(c.action);
+        }
+      } else {
+        autoConnectCooldownUntil = Date.now() + AUTO_CONNECT_COOLDOWN_MS;
+        if (!stopPollsRef.current) setAutoConnectState("sleeping");
+      }
     } finally {
       if (!stopPollsRef.current) setNfcListenBusy(null);
     }
   }, [actionBusy, nfcListenBusy, pollStatus]);
+
+  // Clear sleeping/connecting state as soon as Bridge reports connected.
+  useEffect(() => {
+    if (bridge?.connected) {
+      setAutoConnectState("idle");
+    }
+  }, [bridge?.connected]);
+
+  // One-shot initial-load Bridge auto-connect decision.
+  // Once the first bridge snapshot is observed (or manual disconnect runs in Settings),
+  // mark decided unconditionally so terminal BLE release or manual disconnect NEVER re-claims BLE.
+  useEffect(() => {
+    if (staticDeploy || driver !== "bridge" || !bridge) {
+      return;
+    }
+    if (hasBridgeAutoConnectDecided()) {
+      return;
+    }
+    markBridgeAutoConnectDecided();
+    if (
+      !readAutoConnectPref() ||
+      !bridge.running ||
+      bridge.connected ||
+      bridgeHasActiveWorkflow ||
+      recoveryRequired ||
+      busyExternalBanner ||
+      actionBusy !== null ||
+      nfcListenBusy !== null ||
+      Date.now() < autoConnectCooldownUntil
+    ) {
+      return;
+    }
+    setAutoConnectState("connecting");
+    void (async () => {
+      try {
+        await api.connect();
+        await pollStatus({ clearStickyBusy: true });
+        if (!stopPollsRef.current) {
+          setAutoConnectState("idle");
+        }
+      } catch {
+        autoConnectCooldownUntil = Date.now() + AUTO_CONNECT_COOLDOWN_MS;
+        if (!stopPollsRef.current) {
+          setAutoConnectState("sleeping");
+        }
+      }
+    })();
+  }, [
+    staticDeploy,
+    driver,
+    bridge,
+    bridgeHasActiveWorkflow,
+    recoveryRequired,
+    busyExternalBanner,
+    actionBusy,
+    nfcListenBusy,
+    pollStatus,
+  ]);
+
+  // One-shot initial-load Web BLE auto-reconnect decision.
+  // Any manual connect/disconnect/forget (via MachineContext) or non-idle phase marks decided
+  // so cross-page Settings disconnect or terminal release NEVER re-connects automatically.
+  useEffect(() => {
+    if (driver !== "web-bluetooth") return;
+    if (bleSnapshot.phase !== "idle") {
+      markBleAutoConnectDecided();
+      return;
+    }
+    if (hasBleAutoConnectDecided()) return;
+    if (!bleSnapshot.pairRestored) return;
+    markBleAutoConnectDecided();
+    if (
+      !readAutoConnectPref() ||
+      bleSnapshot.needsChooserToRestore ||
+      Date.now() < autoConnectCooldownUntil
+    ) {
+      return;
+    }
+    void connectBle().catch(() => {
+      autoConnectCooldownUntil = Date.now() + AUTO_CONNECT_COOLDOWN_MS;
+    });
+  }, [
+    driver,
+    bleSnapshot.pairRestored,
+    bleSnapshot.needsChooserToRestore,
+    bleSnapshot.phase,
+    connectBle,
+  ]);
 
   // Unified passive NFC view (strictly mutually exclusive by driver).
   const activeNfc = useMemo(() => {
@@ -1462,7 +1602,7 @@ export default function Dashboard() {
 
       {activeNfc ? (
         <section
-          className="mb-4 rounded-2xl border border-brand/35 bg-surface p-4 shadow-[0_1px_0_rgba(255,255,255,0.03)_inset]"
+          className="mb-4 rounded-2xl border border-brand/35 bg-surface p-4 shadow-[var(--shadow-card)]"
           data-testid="nfc-recognition-card"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1678,317 +1818,6 @@ export default function Dashboard() {
         </section>
       ) : null}
 
-      <div className="mb-5 grid gap-3 sm:grid-cols-3">
-        <Link
-          to="/design"
-          className="rounded-2xl border border-line bg-surface p-4 transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
-        >
-          <div className="flex items-center gap-2 text-sm font-medium text-ink">
-            <Sparkles className="h-4 w-4 text-brand" aria-hidden />
-            {t("dashboard.design")}
-          </div>
-          <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-            {t("dashboard.designHint")}
-          </p>
-        </Link>
-        <Link
-          to="/recipes"
-          className="rounded-2xl border border-line bg-surface p-4 transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
-        >
-          <div className="flex items-center gap-2 text-sm font-medium text-ink">
-            <Beaker className="h-4 w-4 text-accent-blue" aria-hidden />
-            {t("dashboard.recipes")}
-          </div>
-          <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-            {t("dashboard.recipesHint")}
-          </p>
-        </Link>
-        <Link
-          to="/recipes?random=1"
-          className="rounded-2xl border border-line bg-surface p-4 transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
-        >
-          <div className="flex items-center gap-2 text-sm font-medium text-ink">
-            <Dices className="h-4 w-4 text-accent-green" aria-hidden />
-            {t("dashboard.random")}
-          </div>
-          <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-            {t("dashboard.randomHint")}
-          </p>
-        </Link>
-      </div>
-
-      {webBle ? (
-        <Panel title={t("dashboard.webBle")} className="mb-4">
-          <div className="space-y-4">
-            <div className="flex flex-wrap gap-1.5">
-              <StatusPill
-                tone={
-                  bleSnapshot.phase === "connected" ||
-                  bleSnapshot.phase === "armed" ||
-                  bleSnapshot.phase === "brewing" ||
-                  bleSnapshot.phase === "starting" ||
-                  bleSnapshot.phase === "loading"
-                    ? "green"
-                    : bleSnapshot.phase === "error"
-                      ? "red"
-                      : "neutral"
-                }
-              >
-                {tPhase(bleSnapshot.phase)}
-              </StatusPill>
-              {bleSnapshot.machineStateName ? (
-                <StatusPill tone="blue">
-                  {tStatus(bleSnapshot.machineStateName)}
-                </StatusPill>
-              ) : null}
-              {bleSnapshot.hasPairedDevice ? (
-                <StatusPill tone="amber">
-                  {bleSnapshot.deviceName || "paired"}
-                </StatusPill>
-              ) : null}
-              {bleSnapshot.loaded ? (
-                <StatusPill tone="amber">{t("status.armed")}</StatusPill>
-              ) : null}
-            </div>
-            {bleSnapshot.hasPairedDevice ? (
-              <p className="text-xs leading-relaxed text-ink-muted">
-                {bleSnapshot.needsChooserToRestore
-                  ? t("dashboard.pairNeedsChooser")
-                  : bleSnapshot.deviceName
-                    ? t("dashboard.pairedHint").replace(
-                        "{name}",
-                        bleSnapshot.deviceName,
-                      )
-                    : t("dashboard.pairedHintAnon")}
-              </p>
-            ) : null}
-
-            {/* Live View–style machine hero + matrix readouts */}
-            <div className="overflow-hidden rounded-2xl bg-surface-2">
-              <div className="flex flex-col items-center px-4 pb-2 pt-6">
-                <img
-                  src={`${import.meta.env.BASE_URL}studio-machine-close.webp`}
-                  alt="xBloom Studio"
-                  className="h-40 w-auto object-contain opacity-95 drop-shadow-[0_16px_40px_rgba(0,0,0,0.55)] sm:h-48"
-                  draggable={false}
-                />
-                <div className="mt-3 text-center">
-                  <div className="text-sm font-semibold tracking-tight text-ink">
-                    {bleSnapshot.recipeName ||
-                      bleSnapshot.deviceName ||
-                      "xBloom [Studio]"}
-                  </div>
-                  <div className="mt-0.5 text-xs text-ink-faint">
-                    {tMachineOrPhase(
-                      bleSnapshot.machineStateName,
-                      bleSnapshot.phase,
-                    )}
-                    {bleSnapshot.brewElapsedMs != null && liveBrewing
-                      ? ` · ${formatElapsed(bleSnapshot.brewElapsedMs)}`
-                      : ""}
-                  </div>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2 border-t border-line px-4 py-5">
-                <MatrixReadout
-                  label={t("dashboard.cup")}
-                  value={
-                    bleSnapshot.cupWeightG != null
-                      ? bleSnapshot.cupWeightG.toFixed(1)
-                      : "—"
-                  }
-                  unit={bleSnapshot.cupWeightG != null ? "g" : undefined}
-                />
-                <MatrixReadout
-                  label={t("dashboard.water")}
-                  value={
-                    bleSnapshot.dispensedWaterMl != null
-                      ? String(Math.round(bleSnapshot.dispensedWaterMl))
-                      : "—"
-                  }
-                  unit={bleSnapshot.dispensedWaterMl != null ? "ml" : undefined}
-                />
-              </div>
-              {liveBrewing ||
-              (bleSnapshot.telemetrySamples?.length ?? 0) > 1 ? (
-                <div className="border-t border-line px-4 py-3">
-                  <div className="mb-2 flex items-center justify-between text-[11px] text-ink-muted">
-                    <span>{t("dashboard.liveTelemetry")}</span>
-                    {bleSnapshot.targetWaterMl != null &&
-                    bleSnapshot.dispensedWaterMl != null ? (
-                      <span className="tabular-nums">
-                        {Math.min(
-                          100,
-                          Math.round(
-                            (bleSnapshot.dispensedWaterMl /
-                              Math.max(1, bleSnapshot.targetWaterMl)) *
-                              100,
-                          ),
-                        )}
-                        %
-                      </span>
-                    ) : null}
-                  </div>
-                  {bleSnapshot.targetWaterMl != null ? (
-                    <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-surface-3">
-                      <div
-                        className="h-full rounded-full bg-brand transition-[width] duration-300"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            Math.round(
-                              ((bleSnapshot.dispensedWaterMl ?? 0) /
-                                Math.max(1, bleSnapshot.targetWaterMl)) *
-                                100,
-                            ),
-                          )}%`,
-                        }}
-                      />
-                    </div>
-                  ) : null}
-                  <LiveTelemetryChart
-                    samples={bleSnapshot.telemetrySamples ?? []}
-                  />
-                  <div className="mt-2 flex gap-3 text-[10px] text-ink-faint">
-                    <span className="inline-flex items-center gap-1">
-                      <span
-                        className="inline-block h-1.5 w-3 rounded-sm"
-                        style={{ background: "var(--color-chart-water)" }}
-                      />
-                      {t("dashboard.water")}
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span
-                        className="inline-block h-1.5 w-3 rounded-sm"
-                        style={{ background: "var(--color-chart-coffee)" }}
-                      />
-                      {t("dashboard.cup")}
-                    </span>
-                  </div>
-                </div>
-              ) : null}
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              {bleSnapshot.phase === "connecting" ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={actionBusy !== null}
-                  onClick={() => {
-                    bleSession.abortConnect();
-                    setActionError(null);
-                    setActionGuidance(
-                      t("dashboard.connectRetryHint"),
-                    );
-                  }}
-                >
-                  {t("dashboard.cancelConnecting")}
-                </Button>
-              ) : bleSnapshot.phase === "idle" ||
-                bleSnapshot.phase === "disconnected" ||
-                bleSnapshot.phase === "error" ||
-                bleSnapshot.phase === "terminal" ? (
-                <>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={actionBusy !== null}
-                    onClick={() => {
-                      // Reuses saved pair when possible; picker only on first pair.
-                      setActionError(null);
-                      setActionGuidance(null);
-                      void connectBle().catch((e) =>
-                        setActionError(
-                          e instanceof Error ? e.message : String(e),
-                        ),
-                      );
-                    }}
-                  >
-                    {bleSnapshot.hasPairedDevice
-                      ? t("dashboard.connectRemembered")
-                      : t("dashboard.connect")}
-                  </Button>
-                  {bleSnapshot.hasPairedDevice ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={actionBusy !== null}
-                      onClick={() => {
-                        setActionError(null);
-                        setActionGuidance(null);
-                        void connectBle({ forcePicker: true }).catch((e) =>
-                          setActionError(
-                            e instanceof Error ? e.message : String(e),
-                          ),
-                        );
-                      }}
-                    >
-                      {t("dashboard.pickOtherDevice")}
-                    </Button>
-                  ) : null}
-                </>
-              ) : (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={actionBusy !== null}
-                  onClick={handleBleReleaseClick}
-                >
-                  {t("dashboard.disconnect")}
-                </Button>
-              )}
-              <Link
-                to="/recipes"
-                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-brand px-3 text-xs font-medium text-paper hover:brightness-110"
-              >
-                <Beaker className="h-3.5 w-3.5" aria-hidden />
-                {t("dashboard.pickRecipe")}
-              </Link>
-              {webBleCanPause ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={actionBusy !== null}
-                  onClick={() => void runControl("pause")}
-                >
-                  <Pause className="h-3.5 w-3.5" aria-hidden />
-                  {actionBusy === "pause"
-                    ? t("dashboard.pausing")
-                    : t("dashboard.pause")}
-                </Button>
-              ) : null}
-              {webBleCanResume ? (
-                <Button
-                  variant="success"
-                  size="sm"
-                  disabled={actionBusy !== null}
-                  onClick={() => void runControl("resume")}
-                >
-                  <Play className="h-3.5 w-3.5" aria-hidden />
-                  {actionBusy === "resume"
-                    ? t("dashboard.resuming")
-                    : t("dashboard.resume")}
-                </Button>
-              ) : null}
-              {webBleCanCancel ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={actionBusy !== null}
-                  onClick={() => void runControl("cancel")}
-                >
-                  <XCircle className="h-3.5 w-3.5" aria-hidden />
-                  {actionBusy === "cancel"
-                    ? t("dashboard.cancelling")
-                    : t("dashboard.cancelBrew")}
-                </Button>
-              ) : null}
-            </div>
-          </div>
-        </Panel>
-      ) : null}
-
       {busyExternalBanner ? (
         <Alert tone="amber" title={t("dashboard.deviceBusyTitle")} className="mb-4">
           {busyExternalBanner}
@@ -2094,78 +1923,132 @@ export default function Dashboard() {
       ) : null}
 
       {driver === "bridge" || Boolean(trackedId) || recoveryRequired || staleMismatch ? (
-        <>
-          <Panel
-            title={t("dashboard.studioMachine")}
-            action={
-              observeHealth !== "ok" ? (
-                <StatusPill tone={observeHealth === "offline" ? "red" : "amber"}>
-                  {observeHealth === "offline"
-                    ? t("settings.bridgeOffline")
-                    : "Stale"}
-                </StatusPill>
-              ) : null
-            }
-          >
-            {loading && !bridge ? (
+        <section className="mb-4 rounded-3xl border border-line bg-surface p-6 shadow-[var(--shadow-stage)] sm:p-8">
+          {loading && !bridge ? (
+            <div className="flex justify-center py-10">
               <Spinner label={t("common.loading")} />
-            ) : bridge ? (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <StatusPill tone={bridge.running ? "blue" : "red"}>
-                    {t("dashboard.connectionChipBridge")}
-                  </StatusPill>
-                  <StatusPill
-                    tone={
-                      bridge.connected
-                        ? "green"
-                        : bridge.running
-                          ? "neutral"
-                          : "red"
-                    }
-                  >
-                    {bridge.connected
-                      ? t("dashboard.machineLinked")
-                      : bridge.running
-                        ? t("dashboard.readyToBrew")
-                        : t("settings.bridgeOffline")}
-                  </StatusPill>
-                  {bridge.connected && !bridgeHasActiveWorkflow && bridge.running ? (
-                    <StatusPill tone="green">
-                      <Radio className="mr-1 h-3 w-3" aria-hidden />
-                      {t("dashboard.listeningNfc")}
+            </div>
+          ) : bridge ? (
+            <div>
+              {observeHealth !== "ok" || recoveryRequired || bridge.release_pending ? (
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {recoveryRequired ? (
+                      <StatusPill tone="amber">{t("dashboard.recovery")}</StatusPill>
+                    ) : null}
+                    {bridge.release_pending ? (
+                      <StatusPill tone="amber">{t("dashboard.bleReleasePending")}</StatusPill>
+                    ) : null}
+                  </div>
+                  {observeHealth !== "ok" ? (
+                    <StatusPill tone={observeHealth === "offline" ? "red" : "amber"}>
+                      {observeHealth === "offline"
+                        ? t("settings.bridgeOffline")
+                        : "Stale"}
                     </StatusPill>
                   ) : null}
-                  {recoveryRequired ? (
-                    <StatusPill tone="amber">{t("dashboard.recovery")}</StatusPill>
-                  ) : null}
-                  {bridge.release_pending ? (
-                    <StatusPill tone="amber">{t("dashboard.bleReleasePending")}</StatusPill>
-                  ) : null}
                 </div>
+              ) : null}
 
-                <div className="overflow-hidden rounded-2xl bg-surface-2">
-                  <div className="flex flex-col items-center px-4 pb-2 pt-6">
-                    <img
-                      src={`${import.meta.env.BASE_URL}studio-machine-close.webp`}
-                      alt="xBloom Studio"
-                      className="h-40 w-auto object-contain opacity-95 drop-shadow-[0_16px_40px_rgba(0,0,0,0.55)] sm:h-48"
-                      draggable={false}
-                    />
-                    <div className="mt-3 text-center">
-                      <div className="text-sm font-semibold tracking-tight text-ink">
-                        {bridgeTitle}
-                      </div>
-                      <div className="mt-0.5 text-xs text-ink-faint">
+              <div className="flex flex-col items-center text-center">
+                <img
+                  src={`${import.meta.env.BASE_URL}studio-machine-close.webp`}
+                  alt="xBloom Studio"
+                  className="h-44 w-auto object-contain [filter:var(--shadow-machine)] sm:h-52"
+                  draggable={false}
+                />
+                <h2 className="mt-4 text-lg font-semibold tracking-tight text-ink">
+                  {bridgeHasActiveWorkflow
+                    ? bridgeTitle
+                    : bridge.machine || t("dashboard.studioMachine")}
+                </h2>
+
+                <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-sm text-ink-muted">
+                  {autoConnectState === "connecting" || nfcListenBusy === "connect" ? (
+                    <>
+                      <span
+                        className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-brand"
+                        aria-hidden
+                      />
+                      <span>{t("dashboard.autoConnecting")}</span>
+                    </>
+                  ) : bridge.connected && !bridgeHasActiveWorkflow ? (
+                    <>
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full bg-accent-green"
+                        aria-hidden
+                      />
+                      <Radio
+                        className="h-3.5 w-3.5 shrink-0 text-accent-green"
+                        aria-hidden
+                      />
+                      <span>{t("dashboard.studioConnectedReady")}</span>
+                    </>
+                  ) : bridge.connected && bridgeHasActiveWorkflow ? (
+                    <>
+                      <span
+                        className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-brand"
+                        aria-hidden
+                      />
+                      <span>
                         {tMachineOrPhase(
                           asTrimmedString(bridge.activity) ||
                             asTrimmedString(bridge.machine_state),
                           phase,
                         )}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 border-t border-line px-4 py-5">
+                      </span>
+                    </>
+                  ) : !bridge.connected && autoConnectState === "sleeping" && bridge.running ? (
+                    <>
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full bg-ink-faint"
+                        aria-hidden
+                      />
+                      <span>{t("dashboard.studioSleeping")}</span>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={actionBusy !== null || nfcListenBusy !== null}
+                        onClick={() => void handleBridgeNfcConnect()}
+                      >
+                        {t("dashboard.reconnect")}
+                      </Button>
+                    </>
+                  ) : !bridge.connected && bridge.running ? (
+                    <>
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full bg-accent-blue"
+                        aria-hidden
+                      />
+                      <span>{t("dashboard.studioStandby")}</span>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="bridge-listen-nfc-btn"
+                        disabled={actionBusy !== null || nfcListenBusy !== null}
+                        onClick={() => void handleBridgeNfcConnect()}
+                      >
+                        <Radio className="h-3.5 w-3.5" aria-hidden />
+                        {nfcListenBusy === "connect"
+                          ? t("common.loading")
+                          : t("dashboard.listenNfc")}
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full bg-accent-red"
+                        aria-hidden
+                      />
+                      <span>{t("settings.bridgeOffline")}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {bridgeHasActiveWorkflow ? (
+                <div className="mt-6 space-y-5 border-t border-line/70 pt-6">
+                  <div className="grid grid-cols-2 gap-4">
                     <MatrixReadout
                       label={t("dashboard.cup")}
                       value={
@@ -2183,127 +2066,165 @@ export default function Dashboard() {
                       unit={bridgeWaterMl != null ? "ml" : undefined}
                     />
                   </div>
-                  {bridgeTelemetrySamples.length > 1 ||
-                  (trackedId && !durableTerminal) ||
-                  (bridgeTargetMl != null && bridgeWaterMl != null) ? (
-                    <div className="border-t border-line px-4 py-3">
-                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span>{t("dashboard.workflowProgress")}</span>
-                          {bridgeAnalysis.wetBrewS != null ? (
-                            <span className="tabular-nums text-ink-faint">
-                              {t("telemetry.wetBrew")}{" "}
-                              {formatSec(bridgeAnalysis.wetBrewS)}
-                            </span>
-                          ) : null}
-                          {!durableTerminal &&
-                          bridgeAnalysis.liveFlowGps != null ? (
-                            <span className="tabular-nums text-ink-faint">
-                              {t("telemetry.liveFlow")}{" "}
-                              {bridgeAnalysis.liveFlowGps.toFixed(2)} g/s
-                            </span>
-                          ) : null}
-                        </div>
-                        {bridgeTargetMl != null && bridgeWaterMl != null ? (
-                          <span className="tabular-nums">
-                            {Math.min(
-                              100,
-                              Math.round(
-                                (bridgeWaterMl / Math.max(1, bridgeTargetMl)) *
-                                  100,
-                              ),
-                            )}
-                            %
+
+                  <div>
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>{t("dashboard.workflowProgress")}</span>
+                        {bridgeAnalysis.wetBrewS != null ? (
+                          <span className="tabular-nums text-ink-faint">
+                            {t("telemetry.wetBrew")}{" "}
+                            {formatSec(bridgeAnalysis.wetBrewS)}
+                          </span>
+                        ) : null}
+                        {!durableTerminal &&
+                        bridgeAnalysis.liveFlowGps != null ? (
+                          <span className="tabular-nums text-ink-faint">
+                            {t("telemetry.liveFlow")}{" "}
+                            {bridgeAnalysis.liveFlowGps.toFixed(2)} g/s
                           </span>
                         ) : null}
                       </div>
                       {bridgeTargetMl != null && bridgeWaterMl != null ? (
-                        <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-surface-3">
-                          <div
-                            className="h-full rounded-full bg-brand transition-[width] duration-300"
-                            style={{
-                              width: `${Math.min(
+                        <span className="tabular-nums">
+                          {Math.min(
+                            100,
+                            Math.round(
+                              (bridgeWaterMl / Math.max(1, bridgeTargetMl)) *
                                 100,
-                                Math.round(
-                                  (bridgeWaterMl /
-                                    Math.max(1, bridgeTargetMl)) *
-                                    100,
-                                ),
-                              )}%`,
-                            }}
-                          />
-                        </div>
+                            ),
+                          )}
+                          %
+                        </span>
                       ) : null}
-                      {bridgeTelemetrySamples.length > 1 ||
-                      (trackedId && !durableTerminal) ? (
-                        <>
-                          <LiveTelemetryChart
-                            samples={bridgeTelemetrySamples}
-                          />
-                          <div className="mt-2 flex gap-3 text-[10px] text-ink-faint">
-                            <span className="inline-flex items-center gap-1">
-                              <span
-                                className="inline-block h-1.5 w-3 rounded-sm"
-                                style={{
-                                  background: "var(--color-chart-water)",
-                                }}
-                              />
-                              {t("dashboard.water")}
-                            </span>
-                            <span className="inline-flex items-center gap-1">
-                              <span
-                                className="inline-block h-1.5 w-3 rounded-sm"
-                                style={{
-                                  background: "var(--color-chart-coffee)",
-                                }}
-                              />
-                              {t("dashboard.cup")}
-                            </span>
-                          </div>
-                        </>
+                    </div>
+                    {bridgeTargetMl != null && bridgeWaterMl != null ? (
+                      <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-surface-3">
+                        <div
+                          className="h-full rounded-full bg-brand transition-[width] duration-300"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round(
+                                (bridgeWaterMl /
+                                  Math.max(1, bridgeTargetMl)) *
+                                  100,
+                              ),
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    ) : null}
+                    <LiveTelemetryChart samples={bridgeTelemetrySamples} />
+                    <div className="mt-2 flex gap-3 text-[10px] text-ink-faint">
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="inline-block h-1.5 w-3 rounded-sm"
+                          style={{ background: "var(--color-chart-water)" }}
+                        />
+                        {t("dashboard.water")}
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="inline-block h-1.5 w-3 rounded-sm"
+                          style={{ background: "var(--color-chart-coffee)" }}
+                        />
+                        {t("dashboard.cup")}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Controls hidden until stale active-workflow is acknowledged. */}
+                  {trackedId &&
+                  !staleMismatch &&
+                  controlResolution.controlId &&
+                  (!durableTerminal || recoveryRequired) ? (
+                    <div className="flex flex-wrap justify-center gap-2 pt-1">
+                      {controls.has("cancel") ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={actionBusy !== null}
+                          onClick={() => void runControl("cancel")}
+                        >
+                          <XCircle className="h-3.5 w-3.5" aria-hidden />
+                          {actionBusy === "cancel"
+                            ? t("dashboard.cancelling")
+                            : t("dashboard.cancelBrew")}
+                        </Button>
+                      ) : null}
+                      {controls.has("pause") ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={actionBusy !== null}
+                          onClick={() => void runControl("pause")}
+                        >
+                          <Pause className="h-3.5 w-3.5" aria-hidden />
+                          {actionBusy === "pause"
+                            ? t("dashboard.pausing")
+                            : t("dashboard.pause")}
+                        </Button>
+                      ) : null}
+                      {controls.has("resume") ? (
+                        <Button
+                          variant="success"
+                          size="sm"
+                          disabled={actionBusy !== null}
+                          onClick={() => void runControl("resume")}
+                        >
+                          <Play className="h-3.5 w-3.5" aria-hidden />
+                          {actionBusy === "resume"
+                            ? t("dashboard.resuming")
+                            : t("dashboard.resume")}
+                        </Button>
+                      ) : null}
+                      {controls.has("stop") ? (
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          disabled={actionBusy !== null}
+                          onClick={() => void runControl("stop")}
+                        >
+                          <Square className="h-3.5 w-3.5" aria-hidden />
+                          {actionBusy === "stop"
+                            ? t("dashboard.cancelling")
+                            : t("tools.stop")}
+                        </Button>
                       ) : null}
                     </div>
                   ) : null}
                 </div>
-
-                {!bridgeHasActiveWorkflow ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    <p className="text-xs leading-relaxed text-ink-muted">
-                      {bridge.running
-                        ? t("dashboard.linkStudioHint")
-                        : t("dashboard.bridgeDown")}
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      {bridge.running && !bridge.connected ? (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          data-testid="bridge-listen-nfc-btn"
-                          disabled={actionBusy !== null || nfcListenBusy !== null}
-                          onClick={() => void handleBridgeNfcConnect()}
-                        >
-                          <Radio className="h-3.5 w-3.5" aria-hidden />
-                          {nfcListenBusy === "connect"
-                            ? t("common.loading")
-                            : t("dashboard.listenNfc")}
-                        </Button>
-                      ) : null}
+              ) : (
+                <div className="mt-6 flex flex-col items-center gap-3">
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <Link
+                      to="/recipes"
+                      className="inline-flex h-10 items-center gap-1.5 rounded-full bg-brand px-5 text-sm font-medium text-[var(--color-brand-fg)] transition hover:brightness-105 active:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50"
+                    >
+                      <Beaker className="h-4 w-4" aria-hidden />
+                      {t("dashboard.pickRecipe")}
+                    </Link>
+                    <Link
+                      to="/recipes?random=1"
+                      className="inline-flex h-10 items-center gap-1.5 rounded-full border border-line bg-surface-2 px-4 text-sm font-medium text-ink transition-colors hover:bg-surface-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+                    >
+                      <Dices className="h-4 w-4 text-accent-green" aria-hidden />
+                      {t("dashboard.random")}
+                    </Link>
+                  </div>
+                  {(bridge.running && bridge.connected) ||
+                  (webBluetooth.usable && !bridge.connected) ? (
+                    <div className="flex flex-wrap items-center justify-center gap-3">
                       {bridge.running && bridge.connected ? (
                         <Link
                           to="/settings"
                           data-testid="bridge-stop-listen-nfc-btn"
-                          className="inline-flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface-2 px-3 text-xs font-medium text-ink transition-colors hover:bg-surface-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+                          className="text-xs font-medium text-ink-muted underline-offset-4 transition-colors hover:text-ink hover:underline"
                         >
                           {t("dashboard.stopListenNfc")}
                         </Link>
                       ) : null}
-                      <Link
-                        to="/recipes"
-                        className="inline-flex h-8 items-center gap-1.5 rounded-full bg-brand px-3.5 text-xs font-medium text-paper hover:brightness-110"
-                      >
-                        <Beaker className="h-3.5 w-3.5" aria-hidden />
-                        {t("dashboard.pickRecipe")}
-                      </Link>
                       {webBluetooth.usable && !bridge.connected ? (
                         <Button
                           variant="secondary"
@@ -2315,198 +2236,455 @@ export default function Dashboard() {
                         </Button>
                       ) : null}
                     </div>
-                  </div>
-                ) : null}
-
-                {/* Controls hidden until stale active-workflow is acknowledged. */}
-                {trackedId &&
-                !staleMismatch &&
-                controlResolution.controlId &&
-                (!durableTerminal || recoveryRequired) ? (
-                  <div className="flex flex-wrap gap-2">
-                    {controls.has("cancel") ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={actionBusy !== null}
-                        onClick={() => void runControl("cancel")}
-                      >
-                        <XCircle className="h-3.5 w-3.5" aria-hidden />
-                        {actionBusy === "cancel"
-                          ? t("dashboard.cancelling")
-                          : t("dashboard.cancelBrew")}
-                      </Button>
-                    ) : null}
-                    {controls.has("pause") ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={actionBusy !== null}
-                        onClick={() => void runControl("pause")}
-                      >
-                        <Pause className="h-3.5 w-3.5" aria-hidden />
-                        {actionBusy === "pause"
-                          ? t("dashboard.pausing")
-                          : t("dashboard.pause")}
-                      </Button>
-                    ) : null}
-                    {controls.has("resume") ? (
-                      <Button
-                        variant="success"
-                        size="sm"
-                        disabled={actionBusy !== null}
-                        onClick={() => void runControl("resume")}
-                      >
-                        <Play className="h-3.5 w-3.5" aria-hidden />
-                        {actionBusy === "resume"
-                          ? t("dashboard.resuming")
-                          : t("dashboard.resume")}
-                      </Button>
-                    ) : null}
-                    {controls.has("stop") ? (
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        disabled={actionBusy !== null}
-                        onClick={() => void runControl("stop")}
-                      >
-                        <Square className="h-3.5 w-3.5" aria-hidden />
-                        {actionBusy === "stop"
-                          ? t("dashboard.cancelling")
-                          : t("tools.stop")}
-                      </Button>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {trackedId && durableTerminal ? (
-                  <FinalSummaryPanel
-                    summary={finalSummary}
-                    release={release}
-                    workflowId={trackedId}
-                    analysis={bridgeAnalysis}
-                  />
-                ) : null}
-
-                {bridge.last_error ? (
-                  <Alert tone="amber">
-                    {String(bridge.last_error)}
-                  </Alert>
-                ) : null}
-              </div>
-            ) : (
-              <EmptyMachineHint />
-            )}
-          </Panel>
-
-          {bridge ? (
-            <details
-              className="group mt-4 rounded-2xl border border-line bg-surface"
-              open={recoveryRequired || undefined}
-            >
-              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-medium text-ink-muted hover:text-ink">
-                <span className="flex items-center gap-2">
-                  <span>{t("dashboard.diagnosticsToggle")}</span>
-                  <StatusPill tone="blue">{connectionScope}</StatusPill>
-                  {events.length > 0 ? (
-                    <span className="tabular-nums text-[11px] text-ink-faint">
-                      ({events.length})
-                    </span>
                   ) : null}
-                </span>
-                <ChevronDown
-                  className="h-4 w-4 text-ink-faint transition-transform group-open:rotate-180"
-                  aria-hidden
-                />
-              </summary>
-              <div className="space-y-4 border-t border-line px-4 pb-4 pt-3">
-                <div className="flex flex-wrap gap-1.5">
-                  <StatusPill tone={bridge.running ? "green" : "red"}>
-                    {bridge.running
-                      ? t("dashboard.daemonRunning")
-                      : t("dashboard.daemonStopped")}
-                  </StatusPill>
-                  <StatusPill tone={bridge.connected ? "green" : "neutral"}>
-                    {bridge.connected
-                      ? t("dashboard.machineLinked")
-                      : t("dashboard.machineNotLinked")}
-                  </StatusPill>
-                  <StatusPill tone="blue">{connectionScope}</StatusPill>
                 </div>
-                <dl className="grid gap-2 text-sm sm:grid-cols-2">
-                  <FieldRow label={t("history.machine")} value={bridge.machine ?? "-"} />
+              )}
+
+              {bridge.last_error ? (
+                <Alert tone="amber" className="mt-5">
+                  {String(bridge.last_error)}
+                </Alert>
+              ) : null}
+            </div>
+          ) : (
+            <EmptyMachineHint />
+          )}
+        </section>
+      ) : null}
+
+      {webBle ? (
+        <Panel title={t("dashboard.webBle")} className="mb-4 rounded-3xl p-6 shadow-[var(--shadow-stage)] sm:p-8">
+          <div className="space-y-4">
+            <div className="flex flex-wrap gap-1.5">
+              <StatusPill
+                tone={
+                  bleSnapshot.phase === "connected" ||
+                  bleSnapshot.phase === "armed" ||
+                  bleSnapshot.phase === "brewing" ||
+                  bleSnapshot.phase === "starting" ||
+                  bleSnapshot.phase === "loading"
+                    ? "green"
+                    : bleSnapshot.phase === "error"
+                      ? "red"
+                      : "neutral"
+                }
+              >
+                {tPhase(bleSnapshot.phase)}
+              </StatusPill>
+              {bleSnapshot.machineStateName ? (
+                <StatusPill tone="blue">
+                  {tStatus(bleSnapshot.machineStateName)}
+                </StatusPill>
+              ) : null}
+              {bleSnapshot.hasPairedDevice ? (
+                <StatusPill tone="amber">
+                  {bleSnapshot.deviceName || "paired"}
+                </StatusPill>
+              ) : null}
+              {bleSnapshot.loaded ? (
+                <StatusPill tone="amber">{t("status.armed")}</StatusPill>
+              ) : null}
+            </div>
+            {bleSnapshot.hasPairedDevice ? (
+              <p className="text-xs leading-relaxed text-ink-muted">
+                {bleSnapshot.needsChooserToRestore
+                  ? t("dashboard.pairNeedsChooser")
+                  : bleSnapshot.deviceName
+                    ? t("dashboard.pairedHint").replace(
+                        "{name}",
+                        bleSnapshot.deviceName,
+                      )
+                    : t("dashboard.pairedHintAnon")}
+              </p>
+            ) : null}
+
+            {/* Live View–style machine hero + matrix readouts */}
+            <div className="overflow-hidden rounded-2xl">
+              <div className="flex flex-col items-center px-4 pb-2 pt-4">
+                <img
+                  src={`${import.meta.env.BASE_URL}studio-machine-close.webp`}
+                  alt="xBloom Studio"
+                  className="h-44 w-auto object-contain opacity-95 [filter:var(--shadow-machine)] sm:h-52"
+                  draggable={false}
+                />
+                <div className="mt-3 text-center">
+                  <div className="text-base font-semibold tracking-tight text-ink">
+                    {bleSnapshot.recipeName ||
+                      bleSnapshot.deviceName ||
+                      "xBloom [Studio]"}
+                  </div>
+                  <div className="mt-0.5 text-xs text-ink-faint">
+                    {tMachineOrPhase(
+                      bleSnapshot.machineStateName,
+                      bleSnapshot.phase,
+                    )}
+                    {bleSnapshot.brewElapsedMs != null && liveBrewing
+                      ? ` · ${formatElapsed(bleSnapshot.brewElapsedMs)}`
+                      : ""}
+                  </div>
+                </div>
+              </div>
+              {liveBrewing ? (
+                <>
+                  <div className="mt-4 grid grid-cols-2 gap-2 border-t border-line/70 px-4 py-5">
+                    <MatrixReadout
+                      label={t("dashboard.cup")}
+                      value={
+                        bleSnapshot.cupWeightG != null
+                          ? bleSnapshot.cupWeightG.toFixed(1)
+                          : "—"
+                      }
+                      unit={bleSnapshot.cupWeightG != null ? "g" : undefined}
+                    />
+                    <MatrixReadout
+                      label={t("dashboard.water")}
+                      value={
+                        bleSnapshot.dispensedWaterMl != null
+                          ? String(Math.round(bleSnapshot.dispensedWaterMl))
+                          : "—"
+                      }
+                      unit={bleSnapshot.dispensedWaterMl != null ? "ml" : undefined}
+                    />
+                  </div>
+                  <div className="border-t border-line/70 px-4 py-3">
+                    <div className="mb-2 flex items-center justify-between text-[11px] text-ink-muted">
+                      <span>{t("dashboard.liveTelemetry")}</span>
+                      {bleSnapshot.targetWaterMl != null &&
+                      bleSnapshot.dispensedWaterMl != null ? (
+                        <span className="tabular-nums">
+                          {Math.min(
+                            100,
+                            Math.round(
+                              (bleSnapshot.dispensedWaterMl /
+                                Math.max(1, bleSnapshot.targetWaterMl)) *
+                                100,
+                            ),
+                          )}
+                          %
+                        </span>
+                      ) : null}
+                    </div>
+                    {bleSnapshot.targetWaterMl != null ? (
+                      <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-surface-3">
+                        <div
+                          className="h-full rounded-full bg-brand transition-[width] duration-300"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round(
+                                ((bleSnapshot.dispensedWaterMl ?? 0) /
+                                  Math.max(1, bleSnapshot.targetWaterMl)) *
+                                  100,
+                              ),
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    ) : null}
+                    <LiveTelemetryChart
+                      samples={bleSnapshot.telemetrySamples ?? []}
+                    />
+                    <div className="mt-2 flex gap-3 text-[10px] text-ink-faint">
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="inline-block h-1.5 w-3 rounded-sm"
+                          style={{ background: "var(--color-chart-water)" }}
+                        />
+                        {t("dashboard.water")}
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          className="inline-block h-1.5 w-3 rounded-sm"
+                          style={{ background: "var(--color-chart-coffee)" }}
+                        />
+                        {t("dashboard.cup")}
+                      </span>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap justify-center gap-2 pt-2">
+              {bleSnapshot.phase === "connecting" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={actionBusy !== null}
+                  onClick={() => {
+                    bleSession.abortConnect();
+                    setActionError(null);
+                    setActionGuidance(
+                      t("dashboard.connectRetryHint"),
+                    );
+                  }}
+                >
+                  {t("dashboard.cancelConnecting")}
+                </Button>
+              ) : bleSnapshot.phase === "idle" ||
+                bleSnapshot.phase === "disconnected" ||
+                bleSnapshot.phase === "error" ||
+                bleSnapshot.phase === "terminal" ? (
+                <>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={actionBusy !== null}
+                    onClick={() => {
+                      // Reuses saved pair when possible; picker only on first pair.
+                      setActionError(null);
+                      setActionGuidance(null);
+                      void connectBle().catch((e) =>
+                        setActionError(
+                          e instanceof Error ? e.message : String(e),
+                        ),
+                      );
+                    }}
+                  >
+                    {bleSnapshot.hasPairedDevice
+                      ? t("dashboard.connectRemembered")
+                      : t("dashboard.connect")}
+                  </Button>
+                  {bleSnapshot.hasPairedDevice ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={actionBusy !== null}
+                      onClick={() => {
+                        setActionError(null);
+                        setActionGuidance(null);
+                        void connectBle({ forcePicker: true }).catch((e) =>
+                          setActionError(
+                            e instanceof Error ? e.message : String(e),
+                          ),
+                        );
+                      }}
+                    >
+                      {t("dashboard.pickOtherDevice")}
+                    </Button>
+                  ) : null}
+                </>
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={actionBusy !== null}
+                  onClick={handleBleReleaseClick}
+                >
+                  {t("dashboard.disconnect")}
+                </Button>
+              )}
+              <Link
+                to="/recipes"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-brand px-3.5 text-xs font-medium text-[var(--color-brand-fg)] transition hover:brightness-105 active:brightness-95"
+              >
+                <Beaker className="h-3.5 w-3.5" aria-hidden />
+                {t("dashboard.pickRecipe")}
+              </Link>
+              {webBleCanPause ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={actionBusy !== null}
+                  onClick={() => void runControl("pause")}
+                >
+                  <Pause className="h-3.5 w-3.5" aria-hidden />
+                  {actionBusy === "pause"
+                    ? t("dashboard.pausing")
+                    : t("dashboard.pause")}
+                </Button>
+              ) : null}
+              {webBleCanResume ? (
+                <Button
+                  variant="success"
+                  size="sm"
+                  disabled={actionBusy !== null}
+                  onClick={() => void runControl("resume")}
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden />
+                  {actionBusy === "resume"
+                    ? t("dashboard.resuming")
+                    : t("dashboard.resume")}
+                </Button>
+              ) : null}
+              {webBleCanCancel ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={actionBusy !== null}
+                  onClick={() => void runControl("cancel")}
+                >
+                  <XCircle className="h-3.5 w-3.5" aria-hidden />
+                  {actionBusy === "cancel"
+                    ? t("dashboard.cancelling")
+                    : t("dashboard.cancelBrew")}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </Panel>
+      ) : null}
+
+      {trackedId &&
+      durableTerminal &&
+      dismissedSummaryWorkflowId !== trackedId ? (
+        <div className="mt-4">
+          <FinalSummaryPanel
+            summary={finalSummary}
+            release={release}
+            workflowId={trackedId}
+            analysis={bridgeAnalysis}
+            samples={bridgeTelemetrySamples}
+            onDismiss={() => setDismissedSummaryWorkflowId(trackedId)}
+          />
+        </div>
+      ) : null}
+
+      <div className="mt-5 grid gap-3 sm:grid-cols-3">
+        <Link
+          to="/recipes"
+          className="rounded-2xl border border-line bg-surface p-4 shadow-[var(--shadow-card)] transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+        >
+          <div className="flex items-center gap-2 text-sm font-medium text-ink">
+            <Beaker className="h-4 w-4 text-accent-blue" aria-hidden />
+            {t("dashboard.quickBeans")}
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+            {t("dashboard.quickBeansDesc")}
+          </p>
+        </Link>
+        <Link
+          to="/recipes?random=1"
+          className="rounded-2xl border border-line bg-surface p-4 shadow-[var(--shadow-card)] transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+        >
+          <div className="flex items-center gap-2 text-sm font-medium text-ink">
+            <Dices className="h-4 w-4 text-accent-green" aria-hidden />
+            {t("dashboard.random")}
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+            {t("dashboard.randomHint")}
+          </p>
+        </Link>
+        <Link
+          to="/design"
+          className="rounded-2xl border border-line bg-surface p-4 shadow-[var(--shadow-card)] transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+        >
+          <div className="flex items-center gap-2 text-sm font-medium text-ink">
+            <Sparkles className="h-4 w-4 text-brand" aria-hidden />
+            {t("dashboard.design")}
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+            {t("dashboard.designHint")}
+          </p>
+        </Link>
+      </div>
+
+      {(driver === "bridge" || Boolean(trackedId) || recoveryRequired || staleMismatch) && bridge ? (
+        <details
+          className="group mt-5 rounded-2xl border border-line bg-surface shadow-[var(--shadow-card)]"
+          open={recoveryRequired || undefined}
+        >
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-medium text-ink-muted hover:text-ink">
+            <span className="flex items-center gap-2">
+              <span>{t("dashboard.techDetails")}</span>
+              <StatusPill tone="blue">{connectionScope}</StatusPill>
+              {events.length > 0 ? (
+                <span className="tabular-nums text-[11px] text-ink-faint">
+                  ({events.length})
+                </span>
+              ) : null}
+            </span>
+            <ChevronDown
+              className="h-4 w-4 text-ink-faint transition-transform group-open:rotate-180"
+              aria-hidden
+            />
+          </summary>
+          <div className="space-y-4 border-t border-line px-4 pb-4 pt-3">
+            <div className="flex flex-wrap gap-1.5">
+              <StatusPill tone={bridge.running ? "green" : "red"}>
+                {bridge.running
+                  ? t("dashboard.daemonRunning")
+                  : t("dashboard.daemonStopped")}
+              </StatusPill>
+              <StatusPill tone={bridge.connected ? "green" : "neutral"}>
+                {bridge.connected
+                  ? t("dashboard.machineLinked")
+                  : t("dashboard.machineNotLinked")}
+              </StatusPill>
+              <StatusPill tone="blue">{connectionScope}</StatusPill>
+            </div>
+            <dl className="grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
+              <FieldRow label={t("history.machine")} value={bridge.machine ?? "-"} />
+              <FieldRow
+                label="Firmware"
+                value={asTrimmedString(bridge.firmware) ?? "-"}
+              />
+              <FieldRow label={t("dashboard.connScope")} value={connectionScope} />
+              <FieldRow label={t("history.source")} value={workflowSource} />
+              <FieldRow
+                label={t("dashboard.recovery")}
+                value={
+                  recoveryRequired ? "required" : recovery ? "clear" : "-"
+                }
+              />
+              <FieldRow
+                label={t("dashboard.lastBleRelease")}
+                value={formatDisconnect(bridge)}
+              />
+              {bridge.last_disconnect_error ? (
+                <FieldRow
+                  label={t("dashboard.bleReleaseFailed")}
+                  value={String(bridge.last_disconnect_error)}
+                />
+              ) : null}
+              <FieldRow
+                label={t("dashboard.phase")}
+                value={tMachineOrPhase(asTrimmedString(bridge.activity), phase)}
+              />
+              <FieldRow
+                label={t("dashboard.instance")}
+                value={
+                  asTrimmedString(bridge.instance_id)
+                    ? shortId(String(bridge.instance_id), 12)
+                    : "-"
+                }
+              />
+            </dl>
+
+            {trackedId ? (
+              <div className="space-y-3 border-t border-line pt-3">
+                <dl className="grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
+                  <FieldRow label={t("history.workflow")} value={shortId(trackedId, 18)} />
+                  <FieldRow label={t("recipes.kind")} value={displayKind} />
                   <FieldRow
-                    label="Firmware"
-                    value={asTrimmedString(bridge.firmware) ?? "-"}
-                  />
-                  <FieldRow label={t("dashboard.connScope")} value={connectionScope} />
-                  <FieldRow label={t("history.source")} value={workflowSource} />
-                  <FieldRow
-                    label={t("dashboard.recovery")}
+                    label={t("dashboard.phase")}
                     value={
-                      recoveryRequired ? "required" : recovery ? "clear" : "-"
+                      asTrimmedString(summary?.state) ??
+                      finalSummary.result ??
+                      phase ??
+                      "-"
                     }
                   />
                   <FieldRow
-                    label={t("dashboard.lastBleRelease")}
-                    value={formatDisconnect(bridge)}
-                  />
-                  {bridge.last_disconnect_error ? (
-                    <FieldRow
-                      label={t("dashboard.bleReleaseFailed")}
-                      value={String(bridge.last_disconnect_error)}
-                    />
-                  ) : null}
-                  <FieldRow
-                    label={t("dashboard.phase")}
-                    value={tMachineOrPhase(asTrimmedString(bridge.activity), phase)}
-                  />
-                  <FieldRow
-                    label={t("dashboard.instance")}
+                    label={t("history.revision")}
                     value={
-                      asTrimmedString(bridge.instance_id)
-                        ? shortId(String(bridge.instance_id), 12)
-                        : "-"
+                      displayRevision ? shortId(String(displayRevision), 12) : "-"
                     }
                   />
                 </dl>
-
-                {trackedId ? (
-                  <div className="space-y-3 border-t border-line pt-3">
-                    <dl className="grid gap-2 text-sm sm:grid-cols-2">
-                      <FieldRow label={t("history.workflow")} value={shortId(trackedId, 18)} />
-                      <FieldRow label={t("recipes.kind")} value={displayKind} />
-                      <FieldRow
-                        label={t("dashboard.phase")}
-                        value={
-                          asTrimmedString(summary?.state) ??
-                          finalSummary.result ??
-                          phase ??
-                          "-"
-                        }
-                      />
-                      <FieldRow
-                        label={t("history.revision")}
-                        value={
-                          displayRevision ? shortId(String(displayRevision), 12) : "-"
-                        }
-                      />
-                    </dl>
-                    <div className="rounded-xl border border-line bg-surface-2 px-3 py-2 font-mono text-[11px] break-all text-ink">
-                      {trackedId}
-                    </div>
-                    <TelemetryBlock bridge={bridge} />
-                    <EventTimeline events={events} />
-                  </div>
-                ) : (
-                  <p className="text-xs text-ink-muted">
-                    {t("dashboard.noWorkflow")}
-                  </p>
-                )}
+                <div className="rounded-xl border border-line bg-surface-2 px-3 py-2 font-mono text-[11px] break-all text-ink">
+                  {trackedId}
+                </div>
+                <TelemetryBlock bridge={bridge} />
+                <EventTimeline events={events} />
               </div>
-            </details>
-          ) : null}
-        </>
+            ) : (
+              <p className="text-xs text-ink-muted">
+                {t("dashboard.noWorkflow")}
+              </p>
+            )}
+          </div>
+        </details>
       ) : null}
 
       <BrewConfirmDialog
@@ -2527,13 +2705,23 @@ function FinalSummaryPanel({
   release,
   workflowId,
   analysis,
+  samples,
+  onDismiss,
 }: {
   summary: ReturnType<typeof buildFinalSummary>;
   release: ReturnType<typeof bleReleaseLabel>;
   workflowId: string;
   analysis?: BrewTelemetryAnalysis | null;
+  samples?: TelemetrySample[];
+  onDismiss?: () => void;
 }) {
   const { t } = useI18n();
+  const [showCurve, setShowCurve] = useState(false);
+
+  useEffect(() => {
+    setShowCurve(false);
+  }, [workflowId]);
+
   const result = summary.result || "terminal";
   const tone =
     result === "completed" || result === "complete"
@@ -2541,22 +2729,41 @@ function FinalSummaryPanel({
       : result === "failed" || result === "error"
         ? "red"
         : "neutral";
+  const hasCurve = (samples?.length ?? 0) > 1;
 
   return (
-    <div className="rounded-2xl border border-line bg-surface-2 p-3">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <StatusPill tone={tone}>{result}</StatusPill>
-        {release.kind === "released" ? (
-          <StatusPill tone="green">{release.text}</StatusPill>
-        ) : null}
-        {release.kind === "finishing" ? (
-          <StatusPill tone="amber">{release.text}</StatusPill>
-        ) : null}
-        {release.kind === "failed" ? (
-          <StatusPill tone="red">{release.text}</StatusPill>
+    <section
+      className="rounded-2xl border border-line bg-surface p-5 shadow-[var(--shadow-card)]"
+      data-testid="last-brew-summary"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold tracking-tight text-ink">
+            {t("dashboard.lastBrewTitle")}
+          </h3>
+          <StatusPill tone={tone}>{result}</StatusPill>
+          {release.kind === "released" ? (
+            <StatusPill tone="green">{release.text}</StatusPill>
+          ) : null}
+          {release.kind === "finishing" ? (
+            <StatusPill tone="amber">{release.text}</StatusPill>
+          ) : null}
+          {release.kind === "failed" ? (
+            <StatusPill tone="red">{release.text}</StatusPill>
+          ) : null}
+        </div>
+        {onDismiss ? (
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label={t("common.close")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition-colors hover:bg-surface-2 hover:text-ink"
+          >
+            <X className="h-4 w-4" aria-hidden />
+          </button>
         ) : null}
       </div>
-      <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
+      <dl className="mt-3 grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
         <FieldRow label={t("dashboard.phase")} value={summary.result ?? "-"} />
         <FieldRow
           label={t("history.when")}
@@ -2584,15 +2791,45 @@ function FinalSummaryPanel({
           <DrawdownDiagnosisStrip analysis={analysis} />
         </div>
       ) : null}
-      <div className="mt-3">
+      {hasCurve && showCurve ? (
+        <div className="mt-3 border-t border-line pt-3">
+          <LiveTelemetryChart samples={samples!} />
+          <div className="mt-2 flex gap-3 text-[10px] text-ink-faint">
+            <span className="inline-flex items-center gap-1">
+              <span
+                className="inline-block h-1.5 w-3 rounded-sm"
+                style={{ background: "var(--color-chart-water)" }}
+              />
+              {t("dashboard.water")}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span
+                className="inline-block h-1.5 w-3 rounded-sm"
+                style={{ background: "var(--color-chart-coffee)" }}
+              />
+              {t("dashboard.cup")}
+            </span>
+          </div>
+        </div>
+      ) : null}
+      <div className="mt-3 flex flex-wrap items-center gap-3">
         <Link
           to="/history"
           className="text-sm font-medium text-brand hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
         >
           {t("dashboard.viewHistory")}
         </Link>
+        {hasCurve ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setShowCurve((v) => !v)}
+          >
+            {showCurve ? t("dashboard.hideCurve") : t("dashboard.showCurve")}
+          </Button>
+        ) : null}
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -2883,24 +3120,49 @@ function LiveTelemetryChart({
         return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
       })
       .join(" ");
+  const gridY1 = pad + (h - pad * 2) * 0.33;
+  const gridY2 = pad + (h - pad * 2) * 0.66;
   return (
     <svg
       viewBox={`0 0 ${w} ${h}`}
-      className="w-full rounded-xl border border-line bg-paper"
+      className="w-full rounded-xl border border-line"
+      style={{ backgroundColor: "var(--color-chart-bg)" }}
       role="img"
       aria-label="Live brew telemetry"
     >
+      <line
+        x1={pad}
+        y1={gridY1.toFixed(1)}
+        x2={w - pad}
+        y2={gridY1.toFixed(1)}
+        stroke="var(--color-chart-grid)"
+        strokeDasharray="3 3"
+        strokeWidth="1"
+      />
+      <line
+        x1={pad}
+        y1={gridY2.toFixed(1)}
+        x2={w - pad}
+        y2={gridY2.toFixed(1)}
+        stroke="var(--color-chart-grid)"
+        strokeDasharray="3 3"
+        strokeWidth="1"
+      />
       <path
         d={pathFor(water, yMax)}
         fill="none"
         stroke="var(--color-chart-water)"
         strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
       />
       <path
         d={pathFor(cup, yMax)}
         fill="none"
         stroke="var(--color-chart-coffee)"
         strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
       />
     </svg>
   );

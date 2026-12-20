@@ -31,8 +31,8 @@ export function RecipeCard({ content, name, badge, subtitle, compact = false, ch
     const out = t(key);
     return out === key ? vibration : out;
   };
-  return <article className="flex h-full min-w-0 flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-sm" data-testid="recipe-card">
-    <header className="border-b border-line bg-surface-2 px-5 py-4">
+  return <article className="flex h-full min-w-0 flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[var(--shadow-card)] transition-shadow hover:shadow-[var(--shadow-stage)]" data-testid="recipe-card">
+    <header className="border-b border-line bg-surface-2/75 px-5 py-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
         <span className="flex items-center gap-1.5"><Icon size={16} aria-hidden />{coffee ? t(flash ? "editor.flash" : "design.coffee") : t("design.tea")}</span>
         {badge}
@@ -56,10 +56,10 @@ export function RecipeCard({ content, name, badge, subtitle, compact = false, ch
       <div>
         <p className="mb-2 text-xs text-ink-faint">{t(coffee ? "recipes.pours" : "design.steeps")} · {content.pours.length}</p>
         <ol className={compact ? "flex flex-wrap gap-1.5" : "space-y-2"}>
-          {content.pours.map((pour, index) => compact ? <li key={index} className="min-w-12 flex-1 rounded-xl bg-surface-2 px-2 py-2 text-center text-xs">
-            <span className="block font-medium tabular-nums">{pour.ml} ml</span><span className="mt-1 block text-ink-muted">{temperature(pour.temp_c)}</span>
-          </li> : <li key={index} className="rounded-xl bg-surface-2 px-3 py-2.5 text-sm">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1"><span className="text-xs text-ink-faint">{index + 1}.</span><span className="min-w-0 flex-1 break-words">{pour.label}</span><span className="tabular-nums">{pour.ml} ml · {temperature(pour.temp_c)} · {pour.pause_s}s</span></div>
+          {content.pours.map((pour, index) => compact ? <li key={index} className="min-w-12 flex-1 rounded-xl border border-line/60 bg-surface-2/75 px-2 py-2 text-center text-xs">
+            <span className="block font-medium tabular-nums text-ink">{pour.ml} ml</span><span className="mt-1 block text-ink-muted">{temperature(pour.temp_c)}</span>
+          </li> : <li key={index} className="rounded-xl border border-line/60 bg-surface-2/75 px-3.5 py-2.5 text-sm">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1"><span className="text-xs text-ink-faint">{index + 1}.</span><span className="min-w-0 flex-1 break-words font-medium text-ink">{pour.label}</span><span className="tabular-nums text-ink">{pour.ml} ml · {temperature(pour.temp_c)} · {pour.pause_s}s</span></div>
             <p className="mt-1 text-xs text-ink-muted">{labelPattern(pour.pattern)} · {pour.flow_ml_s} ml/s{"vibration" in pour && pour.vibration && pour.vibration !== "none" ? ` · ${t("recipeCard.vibration")} ${labelVibration(pour.vibration)}` : ""}</p>
           </li>)}
         </ol>

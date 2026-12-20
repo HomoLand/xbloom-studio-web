@@ -3,11 +3,44 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0b0b0c" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#f6f6f3" />
+    <meta name="color-scheme" content="light" />
     <meta name="description" content="xBloom Studio Web — Web Bluetooth brew control" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="apple-touch-icon" href="./studio-machine.png" />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("xbloom.theme.v1");
+          if (pref !== "light" && pref !== "dark" && pref !== "system") {
+            pref = "light";
+          }
+          var resolved =
+            pref === "system"
+              ? window.matchMedia &&
+                window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light"
+              : pref;
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.style.colorScheme = resolved;
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute(
+              "content",
+              resolved === "dark" ? "#0c0c0e" : "#f6f6f3"
+            );
+          }
+          var metaScheme = document.querySelector('meta[name="color-scheme"]');
+          if (metaScheme) {
+            metaScheme.setAttribute("content", resolved);
+          }
+        } catch (e) {
+          document.documentElement.dataset.theme = "light";
+          document.documentElement.style.colorScheme = "light";
+        }
+      })();
+    </script>
     <title>xBloom Studio</title>
   </head>
   <body class="bg-paper text-ink">

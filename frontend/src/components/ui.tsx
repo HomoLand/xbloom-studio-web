@@ -56,7 +56,7 @@ export function Panel({
   return (
     <section
       className={cx(
-        "rounded-2xl border border-line bg-surface p-4 shadow-[0_1px_0_rgba(255,255,255,0.03)_inset]",
+        "rounded-2xl border border-line bg-surface p-5 shadow-[var(--shadow-card)]",
         className,
       )}
     >
@@ -95,11 +95,11 @@ export function Button({
         size === "sm" && "h-8 px-3 text-xs",
         size === "md" && "h-9 px-4 text-sm",
         size === "icon" && "h-9 w-9 p-0",
-        /* Official primary: white pill on dark */
+        /* High-contrast theme-aware primary pill CTA */
         variant === "primary" &&
-          "bg-ink text-paper hover:bg-white/90 active:bg-white/80",
+          "bg-[var(--color-cta-bg)] text-[var(--color-cta-fg)] hover:bg-[var(--color-cta-hover)] active:opacity-90",
         variant === "brand" &&
-          "bg-brand text-paper hover:brightness-110 active:brightness-95",
+          "bg-brand text-[var(--color-brand-fg)] hover:brightness-105 active:brightness-95",
         variant === "secondary" &&
           "border border-line bg-surface-2 text-ink hover:bg-surface-3",
         variant === "danger" &&
@@ -206,7 +206,7 @@ export function Segmented<T extends string>({
               "h-8 rounded-full px-3.5 text-xs font-medium transition-colors",
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40",
               active
-                ? "bg-ink text-paper shadow-sm"
+                ? "bg-surface text-ink shadow-sm"
                 : "text-ink-muted hover:text-ink",
             )}
           >
@@ -317,7 +317,7 @@ export function Dialog({
       <button
         type="button"
         aria-label="Close dialog"
-        className="absolute inset-0 bg-black/60 backdrop-blur-[2px]"
+        className="absolute inset-0 bg-[var(--color-scrim)] backdrop-blur-sm"
         disabled={busy}
         onClick={() => {
           if (!busy) onClose();
@@ -330,7 +330,7 @@ export function Dialog({
         aria-labelledby={titleId}
         tabIndex={-1}
         className={cx(
-          "relative z-10 max-h-[min(90vh,720px)] w-full overflow-auto rounded-2xl border border-line bg-surface shadow-2xl shadow-black/50",
+          "relative z-10 max-h-[min(90vh,720px)] w-full overflow-auto rounded-2xl border border-line bg-surface shadow-[var(--shadow-stage)]",
           "focus:outline-none",
           size === "md" && "max-w-lg",
           size === "lg" && "max-w-2xl",
@@ -374,7 +374,7 @@ export function EmptyState({
         <img
           src={`${import.meta.env.BASE_URL}studio-machine.png`}
           alt="xBloom Studio"
-          className="mb-6 h-32 w-auto object-contain opacity-95 drop-shadow-[0_12px_40px_rgba(0,0,0,0.45)] sm:h-40"
+          className="mb-6 h-32 w-auto object-contain opacity-95 [filter:var(--shadow-machine)] sm:h-40"
           draggable={false}
         />
       ) : null}
@@ -437,7 +437,7 @@ export function RecipeThumb({
   return (
     <div
       className={cx(
-        "relative flex h-14 w-14 shrink-0 flex-col justify-between overflow-hidden rounded-xl p-1.5",
+        "relative flex h-14 w-14 shrink-0 flex-col justify-between overflow-hidden rounded-xl p-1.5 ring-1 ring-inset ring-black/5",
         swatch,
         className,
       )}
@@ -469,7 +469,7 @@ export function MatrixReadout({
   return (
     <div className="text-center">
       {label ? (
-        <div className="mb-1 text-[10px] uppercase tracking-wider text-ink-faint">
+        <div className="mb-1 text-[11px] uppercase tracking-wider text-ink-faint">
           {label}
         </div>
       ) : null}
