@@ -3,10 +3,12 @@ import { Coffee, Eye, Pencil, Play, Plus, Snowflake } from "lucide-react";
 import type { BeanRecord, BeanStatus, RecipeRecord } from "../api";
 import { useI18n } from "../i18n/I18nContext";
 import {
+  beanPackCounts,
   buildBeanIndex,
   daysSinceRoast,
   defaultBeanQuickDose,
   estimatedCups,
+  formatPackNumber,
 } from "../lib/beanDomain";
 import { isCoffeeContent, recipeDisplayName } from "../lib/recipeDomain";
 import { Button, EmptyState, Select, Spinner, StatusPill, cx } from "./ui";
@@ -194,13 +196,22 @@ export function BeanStashPanel({
             const linked = beanIndex.recipesByBeanId.get(bean.bean_id) ?? [];
             const quickDose = defaultBeanQuickDose(linked);
             const ageDays = daysSinceRoast(bean.roast_date);
+            const packCounts = beanPackCounts(bean);
             const hasRemaining = bean.remaining_g != null;
             const hasTotal = bean.weight_g != null && bean.weight_g > 0;
-            const cups = hasRemaining
-              ? estimatedCups(bean.remaining_g, quickDose)
-              : null;
+            const showPackMode =
+              packCounts != null &&
+              hasRemaining &&
+              packCounts.remaining != null;
+            const consumeGrams = showPackMode ? packCounts.sizeG : quickDose;
+            const cups =
+              !showPackMode && hasRemaining
+                ? estimatedCups(bean.remaining_g, quickDose)
+                : null;
             const pct =
-              hasRemaining && hasTotal
+              hasRemaining &&
+              hasTotal &&
+              (!showPackMode || packCounts.total != null)
                 ? Math.min(
                     100,
                     Math.max(0, (bean.remaining_g! / bean.weight_g!) * 100),
@@ -259,29 +270,45 @@ export function BeanStashPanel({
                 {hasRemaining ? (
                   <div className="space-y-1.5 rounded-xl border border-line bg-surface-2 px-3 py-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-medium tabular-nums text-ink">
-                        {hasTotal
-                          ? `${formatGrams(bean.remaining_g!)}g / ${formatGrams(bean.weight_g!)}g`
-                          : `${formatGrams(bean.remaining_g!)}g`}
-                        {cups != null
-                          ? ` · ${t("beans.approxCups").replace("{n}", String(cups))}`
-                          : ""}
+                      <span className="min-w-0 text-xs font-medium tabular-nums text-ink">
+                        {showPackMode
+                          ? `${
+                              packCounts.total != null
+                                ? `${formatPackNumber(packCounts.remaining!)} / ${formatPackNumber(packCounts.total)} ${packCounts.unit}`
+                                : `${formatPackNumber(packCounts.remaining!)} ${packCounts.unit}`
+                            } · ${t("beans.perPack")
+                              .replace("{unit}", packCounts.unit)
+                              .replace(
+                                "{g}",
+                                formatPackNumber(packCounts.sizeG),
+                              )}`
+                          : `${
+                              hasTotal
+                                ? `${formatGrams(bean.remaining_g!)}g / ${formatGrams(bean.weight_g!)}g`
+                                : `${formatGrams(bean.remaining_g!)}g`
+                            }${
+                              cups != null
+                                ? ` · ${t("beans.approxCups").replace("{n}", String(cups))}`
+                                : ""
+                            }`}
                       </span>
                       <Button
                         size="sm"
                         variant="secondary"
                         data-testid="bean-consume-btn"
-                        className="h-7 px-2.5 text-[11px]"
+                        className="h-7 shrink-0 px-2.5 text-[11px]"
                         disabled={
                           (bean.remaining_g ?? 0) <= 0 || busyKey === consumeKey
                         }
                         onClick={() =>
                           void runBusy(consumeKey, () =>
-                            onQuickConsume(bean, quickDose),
+                            onQuickConsume(bean, consumeGrams),
                           )
                         }
                       >
-                        -{quickDose}g
+                        {showPackMode
+                          ? `-1 ${packCounts.unit}`
+                          : `-${quickDose}g`}
                       </Button>
                     </div>
                     {pct != null ? (
@@ -291,7 +318,7 @@ export function BeanStashPanel({
                             "h-full rounded-full transition-[width] duration-300",
                             bean.status === "frozen"
                               ? "bg-accent-blue"
-                              : bean.remaining_g! <= quickDose
+                              : bean.remaining_g! <= consumeGrams
                                 ? "bg-accent-amber"
                                 : "bg-accent-green",
                           )}

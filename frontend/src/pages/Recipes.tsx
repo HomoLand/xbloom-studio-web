@@ -59,6 +59,7 @@ import { getAccountCredentials } from "../lib/accountPrefs";
 import {
   buildBeanIndex,
   isBeanAvailable,
+  isPackTrackedBean,
   recipeBeanId,
 } from "../lib/beanDomain";
 import { importShareLink } from "../lib/cloudCatalog";
@@ -864,11 +865,19 @@ export default function Recipes() {
         prev.map((b) => (b.bean_id === res.bean.bean_id ? res.bean : b)),
       );
       if (!res.skipped_untracked && res.deducted_g > 0) {
-        setInfo(
-          t("beans.deductedToast")
-            .replace("{name}", bean.name)
-            .replace("{g}", String(res.deducted_g)),
-        );
+        if (isPackTrackedBean(bean) && grams === bean.pack_size_g) {
+          setInfo(
+            t("beans.deductedPackToast")
+              .replace("{name}", bean.name)
+              .replace("{unit}", bean.pack_unit!.trim()),
+          );
+        } else {
+          setInfo(
+            t("beans.deductedToast")
+              .replace("{name}", bean.name)
+              .replace("{g}", String(res.deducted_g)),
+          );
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

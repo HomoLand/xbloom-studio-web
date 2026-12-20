@@ -745,6 +745,8 @@ export type BeanRecord = {
   status: BeanStatus;
   weight_g?: number | null;
   remaining_g?: number | null;
+  pack_unit?: string | null;
+  pack_size_g?: number | null;
   weight_baseline_at?: string | null;
   notes?: string | null;
   recipe_count: number;
@@ -765,6 +767,8 @@ export type BeanCreateInput = {
   status?: BeanStatus;
   weight_g?: number | null;
   remaining_g?: number | null;
+  pack_unit?: string | null;
+  pack_size_g?: number | null;
   notes?: string | null;
 };
 

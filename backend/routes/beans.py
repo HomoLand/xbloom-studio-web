@@ -26,7 +26,7 @@ BeanStatus = Literal["in_stock", "frozen", "finished"]
 BeanName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 _STATUS_RANK = {"in_stock": 0, "frozen": 1, "finished": 2}
 _COLUMNS = {"name", "origin", "process", "roast_level", "altitude", "flavor_notes", "roast_date"}
-_META_FIELDS = {"roaster", "status", "weight_g", "notes"}
+_META_FIELDS = {"roaster", "status", "weight_g", "pack_unit", "pack_size_g", "notes"}
 
 
 class _BeanFields(StrictRequestModel):
@@ -39,7 +39,21 @@ class _BeanFields(StrictRequestModel):
     roast_date: str | None = Field(default=None, pattern=r"^(?:[0-9]{4}-[0-9]{2}-[0-9]{2})?$")
     weight_g: float | None = Field(default=None, gt=0, le=50000)
     remaining_g: float | None = Field(default=None, ge=0, le=50000)
+    pack_unit: str | None = Field(default=None, max_length=16)
+    pack_size_g: float | None = Field(default=None, strict=True, gt=0, le=500)
     notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("pack_unit", mode="before")
+    @classmethod
+    def _trim_pack_unit(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @field_validator("pack_size_g")
+    @classmethod
+    def _round_pack_size(cls, value: float | None) -> float | None:
+        return None if value is None else round(value, 1)
 
 
 class CreateBeanBody(_BeanFields):
@@ -114,6 +128,8 @@ def _normalize_bean(row_dict: dict[str, Any], recipe_count: int) -> dict[str, An
         "roaster": meta.get("roaster"),
         "weight_g": meta.get("weight_g"),
         "remaining_g": meta.get("remaining_g"),
+        "pack_unit": meta.get("pack_unit"),
+        "pack_size_g": meta.get("pack_size_g"),
         "weight_baseline_at": meta.get("weight_baseline_at"),
         "notes": meta.get("notes"),
         "recipe_count": recipe_count,
@@ -153,6 +169,21 @@ def _set_baseline(conn: sqlite3.Connection, meta: dict[str, Any], remaining: flo
         meta["remaining_g"] = remaining
         meta["weight_baseline_at"] = utc_now()
         meta["bridge_cursor_id"] = _current_history_high_watermark(conn)
+
+
+def _valid_grams(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 500
+
+
+def _normalize_pack(meta: dict[str, Any], body: _BeanFields) -> None:
+    if meta.get("pack_unit") is None:
+        # Clearing the unit drops an inherited size, but never discard a newly supplied size.
+        if body.pack_size_g is not None:
+            _raise_http(422, "validation", "pack_size_g requires pack_unit")
+        meta.pop("pack_unit", None)
+        meta.pop("pack_size_g", None)
+    elif not _valid_grams(meta.get("pack_size_g")):
+        _raise_http(422, "validation", "pack_unit requires a positive pack_size_g")
 
 
 def _deduct(meta: dict[str, Any], grams: float) -> float:
@@ -209,11 +240,13 @@ def sync_bridge_brews_in_tx(conn: sqlite3.Connection) -> tuple[list[dict], int]:
                 or event["id"] <= cursors[bean_id]
             ):
                 continue
-            dose = _json_object(event["snapshot_json"]).get("dose_g")
-            if isinstance(dose, bool) or not isinstance(dose, (int, float)) or not 0 < dose <= 500:
-                continue
             bean = tracked[bean_id]
             meta = bean["metadata"]
+            dose = meta.get("pack_size_g")
+            if not meta.get("pack_unit") or not _valid_grams(dose):
+                dose = _json_object(event["snapshot_json"]).get("dose_g")
+                if not _valid_grams(dose):
+                    continue
             old = float(meta["remaining_g"])
             deducted = _deduct(meta, float(dose))
             if meta["remaining_g"] != old:
@@ -250,6 +283,7 @@ def list_beans(query: str | None = None, status: BeanStatus | None = None) -> di
 @router.post("")
 def create_bean(body: CreateBeanBody) -> dict[str, Any]:
     meta = body.model_dump(include=_META_FIELDS, exclude_none=True)
+    _normalize_pack(meta, body)
     remaining = body.remaining_g
     if body.weight_g is not None and "remaining_g" not in body.model_fields_set:
         remaining = round(body.weight_g, 1)
@@ -277,6 +311,7 @@ def update_bean(bean_id: str, body: UpdateBeanBody) -> dict[str, Any]:
         bean.update(body.model_dump(include=_COLUMNS, exclude_unset=True))
         meta = bean["metadata"]
         meta.update(body.model_dump(include=_META_FIELDS, exclude_unset=True))
+        _normalize_pack(meta, body)
         if "remaining_g" in body.model_fields_set:
             remaining = None if body.remaining_g is None else round(body.remaining_g, 1)
             _set_baseline(conn, meta, remaining)

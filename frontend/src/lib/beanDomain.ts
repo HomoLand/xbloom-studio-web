@@ -56,6 +56,54 @@ export function daysSinceRoast(
   return diffDays;
 }
 
+export function formatPackNumber(n: number): string {
+  const rounded = Math.round(n * 10) / 10;
+  const normalized = rounded === 0 ? 0 : rounded;
+  return Number.isInteger(normalized)
+    ? String(normalized)
+    : normalized.toFixed(1);
+}
+
+export function isPackTrackedBean(
+  bean: Pick<BeanRecord, "pack_unit" | "pack_size_g">,
+): boolean {
+  return (
+    Boolean(bean.pack_unit?.trim()) &&
+    bean.pack_size_g != null &&
+    Number.isFinite(bean.pack_size_g) &&
+    bean.pack_size_g > 0
+  );
+}
+
+export type BeanPackCounts = {
+  unit: string;
+  sizeG: number;
+  remaining: number | null;
+  total: number | null;
+};
+
+function roundPackCount(grams: number, sizeG: number): number {
+  const val = Math.round((grams / sizeG) * 10) / 10;
+  return val === 0 ? 0 : val;
+}
+
+export function beanPackCounts(
+  bean: Pick<BeanRecord, "pack_unit" | "pack_size_g" | "remaining_g" | "weight_g">,
+): BeanPackCounts | null {
+  if (!isPackTrackedBean(bean)) return null;
+  const unit = bean.pack_unit!.trim();
+  const sizeG = bean.pack_size_g!;
+  const remaining =
+    bean.remaining_g != null && Number.isFinite(bean.remaining_g)
+      ? roundPackCount(bean.remaining_g, sizeG)
+      : null;
+  const total =
+    bean.weight_g != null && Number.isFinite(bean.weight_g) && bean.weight_g > 0
+      ? roundPackCount(bean.weight_g, sizeG)
+      : null;
+  return { unit, sizeG, remaining, total };
+}
+
 export function estimatedCups(
   remainingG: number | null | undefined,
   doseG = 15,

@@ -95,6 +95,8 @@ def test_crud_normalization_filter_sort_and_partial_patch(client):
         "status",
         "weight_g",
         "remaining_g",
+        "pack_unit",
+        "pack_size_g",
         "weight_baseline_at",
         "notes",
         "recipe_count",
@@ -105,6 +107,7 @@ def test_crud_normalization_filter_sort_and_partial_patch(client):
     assert bean["name"] == "加蒂纳" and bean["roaster"] == "治光师"
     assert bean["status"] == "in_stock" and bean["recipe_count"] == 0
     assert bean["weight_g"] == 100.24 and bean["remaining_g"] == 100.2
+    assert bean["pack_unit"] is None and bean["pack_size_g"] is None
     assert datetime.fromisoformat(bean["weight_baseline_at"]).tzinfo == UTC
     assert bean["metadata"]["bridge_cursor_id"] == 0
     bid = bean["bean_id"]
@@ -164,6 +167,14 @@ def test_validation_and_browser_boundary(client):
         {"weight_g": 50001},
         {"remaining_g": -1},
         {"remaining_g": 50001},
+        {"pack_unit": "条"},
+        {"pack_size_g": 16},
+        {"pack_unit": "  ", "pack_size_g": 16},
+        {"pack_unit": "x" * 17, "pack_size_g": 16},
+        {"pack_unit": "条", "pack_size_g": 0},
+        {"pack_unit": "条", "pack_size_g": 0.01},
+        {"pack_unit": "条", "pack_size_g": 500.01},
+        {"pack_unit": "条", "pack_size_g": True},
         {"status": "unknown"},
         {"notes": "/tmp/unsafe.txt"},
         {"bridge_cursor_id": 1},
@@ -180,6 +191,70 @@ def test_validation_and_browser_boundary(client):
     assert client.get("/api/beans?status=bad").status_code == 422
     assert client.post("/api/recipes/unknown/bean", json={"bean_id": ""}).status_code == 422
     assert client.get("/api/beans").json()["count"] == 1
+
+
+def test_pack_create_get_and_partial_patch_preserve_inventory(client):
+    _, rev = _recipe(client)
+    with state_store() as store:
+        _brew(store, rev)
+    bean = _create(client, pack_unit="条", pack_size_g=16, remaining_g=32)
+    assert bean["pack_unit"] == "条" and bean["pack_size_g"] == 16.0
+    assert bean["remaining_g"] == 32.0 and bean["metadata"]["bridge_cursor_id"] == 1
+    assert _inventory(client)["Kenya"] == bean
+
+    # An unrelated edit must not advance the cursor past a pending event.
+    with state_store() as store:
+        _brew(store, rev)
+    path = f"/api/beans/{bean['bean_id']}"
+    edits = {"name": "New", "roast_date": "2026-12-08"}
+    patched = client.patch(path, json=edits).json()["bean"]
+    assert patched["name"] == "New" and patched["roast_date"] == edits["roast_date"]
+    assert patched["metadata"] == bean["metadata"]
+    assert patched["pack_unit"] == "条" and patched["pack_size_g"] == 16.0
+    assert patched["remaining_g"] == 32.0
+
+    for invalid in ({"pack_size_g": None}, {"pack_unit": None, "pack_size_g": 15}):
+        assert client.patch(path, json=invalid).status_code == 422
+    assert _inventory(client)["New"] == patched
+    cleared = client.patch(path, json={"pack_unit": None}).json()["bean"]
+    assert cleared["pack_unit"] is None and cleared["pack_size_g"] is None
+    assert not {"pack_unit", "pack_size_g"} & cleared["metadata"].keys()
+    assert cleared["remaining_g"] == 32.0 and cleared["metadata"]["bridge_cursor_id"] == 1
+    assert _inventory(client)["New"] == cleared
+
+
+def test_pack_patch_normalizes_and_validates_merged_fields(client):
+    bean = _create(client, pack_unit="  ")
+    assert bean["pack_unit"] is None and bean["pack_size_g"] is None
+    path = f"/api/beans/{bean['bean_id']}"
+    pack = {"pack_unit": "  pod  ", "pack_size_g": 15.96}
+    configured = client.patch(path, json=pack).json()["bean"]
+    assert configured["pack_unit"] == "pod" and configured["pack_size_g"] == 16.0
+    resized = client.patch(path, json={"pack_size_g": 15.24}).json()["bean"]
+    assert resized["pack_unit"] == "pod" and resized["pack_size_g"] == 15.2
+    renamed = client.patch(path, json={"pack_unit": "包"}).json()["bean"]
+    assert renamed["pack_unit"] == "包" and renamed["pack_size_g"] == 15.2
+    cleared = client.patch(path, json={"pack_unit": " "}).json()["bean"]
+    assert cleared["pack_unit"] is None and cleared["pack_size_g"] is None
+
+
+def test_bridge_deducts_one_pack_per_completed_brew_regardless_of_dose(client):
+    rid, rev = _recipe(client)
+    bean = _create(client, pack_unit="条", pack_size_g=16, remaining_g=32)
+    _bind(client, rid, bean["bean_id"])
+    with state_store() as store:
+        _brew(store, rev, outcome="cancelled")
+        wid = _brew(store, rev, dose=15.0)
+    result = _sync(client)
+    assert result["synced_count"] == 1
+    assert result["deductions"][0]["workflow_id"] == wid
+    assert result["deductions"][0]["grams"] == 16.0
+    assert result["beans"][0]["remaining_g"] == 16.0
+    assert _sync(client)["synced_count"] == 0
+    with state_store() as store:
+        _brew(store, rev, dose=None)
+    assert _sync(client)["deductions"][0]["grams"] == 16.0
+    assert _inventory(client)["Kenya"]["remaining_g"] == 0.0
 
 
 def test_recipe_links_archive_and_delete_preserve_metadata_and_revisions(client):

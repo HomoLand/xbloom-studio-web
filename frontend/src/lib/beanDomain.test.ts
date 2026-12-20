@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { BeanRecord, RecipeContent, RecipeRecord } from "../api.ts";
 import {
+  beanPackCounts,
   buildBeanIndex,
   daysSinceRoast,
   defaultBeanQuickDose,
   estimatedCups,
+  formatPackNumber,
   isBeanAvailable,
+  isPackTrackedBean,
   recipeBeanId,
 } from "./beanDomain.ts";
 import { defaultCoffeeRecipe, defaultTeaRecipe } from "./recipeDomain.ts";
@@ -141,4 +144,109 @@ test("buildBeanIndex tracks inStockRecipeIds and unlinkedHostCoffeeRecipes corre
     index.unlinkedHostCoffeeRecipes.map((r) => r.recipe_id),
     ["r-unlinked", "r-orphan"],
   );
+});
+
+test("isPackTrackedBean detects valid pack unit and positive finite pack_size_g", () => {
+  assert.equal(
+    isPackTrackedBean({ pack_unit: "条", pack_size_g: 16 }),
+    true,
+  );
+  assert.equal(
+    isPackTrackedBean({ pack_unit: " stick ", pack_size_g: 15.5 }),
+    true,
+  );
+  assert.equal(isPackTrackedBean({ pack_unit: null, pack_size_g: 16 }), false);
+  assert.equal(isPackTrackedBean({ pack_unit: "", pack_size_g: 16 }), false);
+  assert.equal(isPackTrackedBean({ pack_unit: "   ", pack_size_g: 16 }), false);
+  assert.equal(isPackTrackedBean({ pack_unit: "条", pack_size_g: null }), false);
+  assert.equal(
+    isPackTrackedBean({ pack_unit: "条", pack_size_g: undefined }),
+    false,
+  );
+  assert.equal(isPackTrackedBean({ pack_unit: "条", pack_size_g: 0 }), false);
+  assert.equal(isPackTrackedBean({ pack_unit: "条", pack_size_g: -15 }), false);
+  assert.equal(
+    isPackTrackedBean({ pack_unit: "条", pack_size_g: Number.NaN }),
+    false,
+  );
+  assert.equal(
+    isPackTrackedBean({ pack_unit: "条", pack_size_g: Number.POSITIVE_INFINITY }),
+    false,
+  );
+  assert.equal(isPackTrackedBean({}), false);
+});
+
+test("beanPackCounts computes integer and fractional pack counts and falls back to null in gram mode", () => {
+  assert.equal(
+    beanPackCounts({
+      pack_unit: null,
+      pack_size_g: null,
+      remaining_g: 100,
+      weight_g: 200,
+    }),
+    null,
+  );
+  assert.equal(
+    beanPackCounts({
+      pack_unit: "条",
+      pack_size_g: 0,
+      remaining_g: 32,
+      weight_g: 64,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    beanPackCounts({
+      pack_unit: " 条 ",
+      pack_size_g: 16,
+      remaining_g: 32,
+      weight_g: 64,
+    }),
+    { unit: "条", sizeG: 16, remaining: 2, total: 4 },
+  );
+  assert.deepEqual(
+    beanPackCounts({
+      pack_unit: "发",
+      pack_size_g: 15,
+      remaining_g: 20,
+      weight_g: 50,
+    }),
+    { unit: "发", sizeG: 15, remaining: 1.3, total: 3.3 },
+  );
+  assert.deepEqual(
+    beanPackCounts({
+      pack_unit: "包",
+      pack_size_g: 16,
+      remaining_g: 48,
+      weight_g: null,
+    }),
+    { unit: "包", sizeG: 16, remaining: 3, total: null },
+  );
+  assert.deepEqual(
+    beanPackCounts({
+      pack_unit: "根",
+      pack_size_g: 15,
+      remaining_g: 0,
+      weight_g: 0,
+    }),
+    { unit: "根", sizeG: 15, remaining: 0, total: null },
+  );
+  assert.deepEqual(
+    beanPackCounts({
+      pack_unit: "stick",
+      pack_size_g: 16,
+      remaining_g: null,
+      weight_g: 80,
+    }),
+    { unit: "stick", sizeG: 16, remaining: null, total: 5 },
+  );
+});
+
+test("formatPackNumber strips trailing .0 and keeps 1 decimal when fractional", () => {
+  assert.equal(formatPackNumber(2), "2");
+  assert.equal(formatPackNumber(2.0), "2");
+  assert.equal(formatPackNumber(2.04), "2");
+  assert.equal(formatPackNumber(1.34), "1.3");
+  assert.equal(formatPackNumber(1.36), "1.4");
+  assert.equal(formatPackNumber(-0.01), "0");
 });

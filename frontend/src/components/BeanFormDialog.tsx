@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Trash2 } from "lucide-react";
 import {
   api,
@@ -9,6 +9,10 @@ import {
 } from "../api";
 import { useI18n } from "../i18n/I18nContext";
 import {
+  beanPackCounts,
+  formatPackNumber,
+} from "../lib/beanDomain";
+import {
   Alert,
   Button,
   Dialog,
@@ -16,6 +20,7 @@ import {
   Segmented,
   TextArea,
   TextInput,
+  cx,
 } from "./ui";
 
 type Props = {
@@ -25,6 +30,11 @@ type Props = {
   onSaved: (bean: BeanRecord) => void;
   onDeleted?: (beanId: string) => void;
 };
+
+type TrackMode = "grams" | "packs";
+
+const ZH_UNIT_PRESETS = ["条", "发", "根", "包"] as const;
+const EN_UNIT_PRESETS = ["stick", "pod", "tube", "pack"] as const;
 
 type FormState = {
   name: string;
@@ -36,12 +46,18 @@ type FormState = {
   altitude: string;
   flavor_notes: string;
   roast_date: string;
+  track_mode: TrackMode;
   weight_g: string;
   remaining_g: string;
+  pack_unit: string;
+  pack_size_g: string;
+  total_packs: string;
+  remaining_packs: string;
   notes: string;
 };
 
-function initialForm(bean: BeanRecord | null): FormState {
+function initialForm(bean: BeanRecord | null, defaultUnit: string): FormState {
+  const packCounts = bean ? beanPackCounts(bean) : null;
   return {
     name: bean?.name ?? "",
     roaster: bean?.roaster ?? "",
@@ -52,8 +68,17 @@ function initialForm(bean: BeanRecord | null): FormState {
     altitude: bean?.altitude ?? "",
     flavor_notes: bean?.flavor_notes ?? "",
     roast_date: bean?.roast_date ?? "",
+    track_mode: packCounts ? "packs" : "grams",
     weight_g: bean?.weight_g != null ? String(bean.weight_g) : "",
     remaining_g: bean?.remaining_g != null ? String(bean.remaining_g) : "",
+    pack_unit: packCounts ? packCounts.unit : defaultUnit,
+    pack_size_g: packCounts ? String(packCounts.sizeG) : "15",
+    total_packs:
+      packCounts?.total != null ? formatPackNumber(packCounts.total) : "",
+    remaining_packs:
+      packCounts?.remaining != null
+        ? formatPackNumber(packCounts.remaining)
+        : "",
     notes: bean?.notes ?? "",
   };
 }
@@ -70,6 +95,10 @@ function normNum(val: string): number | null {
   return Number.isFinite(n) ? n : Number.NaN;
 }
 
+function roundWeight(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
 export function BeanFormDialog({
   open,
   bean,
@@ -77,8 +106,19 @@ export function BeanFormDialog({
   onSaved,
   onDeleted,
 }: Props) {
-  const { t } = useI18n();
-  const [form, setForm] = useState<FormState>(() => initialForm(bean));
+  const { t, locale } = useI18n();
+  const defaultUnit = locale === "en" ? "pack" : "条";
+  const unitPresets = locale === "en" ? EN_UNIT_PRESETS : ZH_UNIT_PRESETS;
+  const [form, setForm] = useState<FormState>(() =>
+    initialForm(bean, defaultUnit),
+  );
+  const initialPackRef = useRef<{
+    total_packs: string;
+    remaining_packs: string;
+  }>({
+    total_packs: form.total_packs,
+    remaining_packs: form.remaining_packs,
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -87,11 +127,16 @@ export function BeanFormDialog({
 
   useEffect(() => {
     if (!open) return;
-    setForm(initialForm(bean));
+    const init = initialForm(bean, locale === "en" ? "pack" : "条");
+    setForm(init);
+    initialPackRef.current = {
+      total_packs: init.total_packs,
+      remaining_packs: init.remaining_packs,
+    };
     setError(null);
     setConfirmDelete(false);
     setBusy(false);
-  }, [open, bean]);
+  }, [open, bean, locale]);
 
   const setField = <K extends keyof FormState>(key: K, value: FormState[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -113,21 +158,96 @@ export function BeanFormDialog({
       return;
     }
 
-    const weightG = normNum(form.weight_g);
-    const remainingG = normNum(form.remaining_g);
-    if (
-      Number.isNaN(weightG) ||
-      (weightG != null && (weightG <= 0 || weightG > 50000))
-    ) {
-      setError(t("beans.invalidWeight"));
-      return;
-    }
-    if (
-      Number.isNaN(remainingG) ||
-      (remainingG != null && (remainingG < 0 || remainingG > 50000))
-    ) {
-      setError(t("beans.invalidWeight"));
-      return;
+    let targetPackUnit: string | null = null;
+    let targetPackSizeG: number | null = null;
+    let targetWeightG: number | null = null;
+    let targetRemainingG: number | null = null;
+
+    if (form.track_mode === "packs") {
+      const packUnit = form.pack_unit.trim();
+      if (!packUnit || packUnit.length > 16) {
+        setError(t("beans.invalidPackUnit"));
+        return;
+      }
+      const packSizeG = normNum(form.pack_size_g);
+      if (
+        packSizeG == null ||
+        Number.isNaN(packSizeG) ||
+        packSizeG <= 0 ||
+        packSizeG > 500
+      ) {
+        setError(t("beans.invalidPackSize"));
+        return;
+      }
+      const totalPacks = normNum(form.total_packs);
+      if (
+        Number.isNaN(totalPacks) ||
+        (totalPacks != null &&
+          (totalPacks <= 0 || totalPacks * packSizeG > 50000))
+      ) {
+        setError(t("beans.invalidPackCount"));
+        return;
+      }
+      const remainingPacks = normNum(form.remaining_packs);
+      if (
+        Number.isNaN(remainingPacks) ||
+        (remainingPacks != null &&
+          (remainingPacks < 0 || remainingPacks * packSizeG > 50000))
+      ) {
+        setError(t("beans.invalidPackCount"));
+        return;
+      }
+
+      targetPackUnit = packUnit;
+      targetPackSizeG = packSizeG;
+      if (isEdit) {
+        const sizeUnchanged =
+          bean.pack_size_g != null && packSizeG === bean.pack_size_g;
+        targetWeightG =
+          sizeUnchanged &&
+          form.total_packs.trim() === initialPackRef.current.total_packs
+            ? (bean.weight_g ?? null)
+            : totalPacks != null
+              ? roundWeight(totalPacks * packSizeG)
+              : null;
+        targetRemainingG =
+          sizeUnchanged &&
+          form.remaining_packs.trim() === initialPackRef.current.remaining_packs
+            ? (bean.remaining_g ?? null)
+            : remainingPacks != null
+              ? roundWeight(remainingPacks * packSizeG)
+              : null;
+      } else {
+        targetWeightG =
+          totalPacks != null ? roundWeight(totalPacks * packSizeG) : null;
+        targetRemainingG =
+          remainingPacks != null
+            ? roundWeight(remainingPacks * packSizeG)
+            : targetWeightG;
+      }
+    } else {
+      const weightG = normNum(form.weight_g);
+      const remainingG = normNum(form.remaining_g);
+      if (
+        Number.isNaN(weightG) ||
+        (weightG != null && (weightG <= 0 || weightG > 50000))
+      ) {
+        setError(t("beans.invalidWeight"));
+        return;
+      }
+      if (
+        Number.isNaN(remainingG) ||
+        (remainingG != null && (remainingG < 0 || remainingG > 50000))
+      ) {
+        setError(t("beans.invalidWeight"));
+        return;
+      }
+      targetPackUnit = null;
+      targetPackSizeG = null;
+      targetWeightG = weightG;
+      targetRemainingG = isEdit
+        ? remainingG
+        : (remainingG ?? (weightG != null ? weightG : null));
     }
 
     setBusy(true);
@@ -143,8 +263,10 @@ export function BeanFormDialog({
           flavor_notes: normStr(form.flavor_notes),
           roast_date: normStr(form.roast_date),
           status: form.status,
-          weight_g: weightG,
-          remaining_g: remainingG ?? (weightG != null ? weightG : null),
+          weight_g: targetWeightG,
+          remaining_g: targetRemainingG,
+          pack_unit: targetPackUnit,
+          pack_size_g: targetPackSizeG,
           notes: normStr(form.notes),
         };
         const res = await api.createBean(body);
@@ -178,13 +300,21 @@ export function BeanFormDialog({
       if (form.status !== bean.status) {
         patch.status = form.status;
       }
+      const prevPackUnit = normStr(bean.pack_unit ?? "");
+      if (targetPackUnit !== prevPackUnit) {
+        patch.pack_unit = targetPackUnit;
+      }
+      const prevPackSizeG = bean.pack_size_g ?? null;
+      if (targetPackSizeG !== prevPackSizeG) {
+        patch.pack_size_g = targetPackSizeG;
+      }
       const prevWeight = bean.weight_g ?? null;
-      if (weightG !== prevWeight) {
-        patch.weight_g = weightG;
+      if (targetWeightG !== prevWeight) {
+        patch.weight_g = targetWeightG;
       }
       const prevRemaining = bean.remaining_g ?? null;
-      if (remainingG !== prevRemaining) {
-        patch.remaining_g = remainingG;
+      if (targetRemainingG !== prevRemaining) {
+        patch.remaining_g = targetRemainingG;
       }
 
       if (Object.keys(patch).length === 0) {
@@ -218,6 +348,65 @@ export function BeanFormDialog({
     { value: "frozen", label: t("beans.statusFrozen") },
     { value: "finished", label: t("beans.statusFinished") },
   ];
+
+  const trackModeOptions: Array<{ value: TrackMode; label: string }> = [
+    { value: "grams", label: t("beans.trackModeGrams") },
+    { value: "packs", label: t("beans.trackModePacks") },
+  ];
+
+  const previewPackUnit = form.pack_unit.trim() || defaultUnit;
+  const previewPackSize = normNum(form.pack_size_g);
+  const previewTotalPacks = normNum(form.total_packs);
+  const previewRemainingPacks = normNum(form.remaining_packs);
+  const canPreviewPack =
+    previewPackSize != null &&
+    !Number.isNaN(previewPackSize) &&
+    previewPackSize > 0 &&
+    previewPackSize <= 500;
+  const packPreviewText = (() => {
+    if (!canPreviewPack) return t("beans.packHint");
+    const hasTot =
+      previewTotalPacks != null &&
+      !Number.isNaN(previewTotalPacks) &&
+      previewTotalPacks > 0;
+    const hasRem =
+      previewRemainingPacks != null &&
+      !Number.isNaN(previewRemainingPacks) &&
+      previewRemainingPacks >= 0;
+    const sizeLabel = formatPackNumber(previewPackSize);
+    if (hasRem && hasTot) {
+      const remG = formatPackNumber(
+        roundWeight(previewRemainingPacks * previewPackSize),
+      );
+      const totG = formatPackNumber(
+        roundWeight(previewTotalPacks * previewPackSize),
+      );
+      return t("beans.packPreviewPair")
+        .replace("{rem}", remG)
+        .replace("{total}", totG)
+        .replace("{unit}", previewPackUnit)
+        .replace("{size}", sizeLabel);
+    }
+    if (hasRem) {
+      const remG = formatPackNumber(
+        roundWeight(previewRemainingPacks * previewPackSize),
+      );
+      return t("beans.packPreview")
+        .replace("{g}", remG)
+        .replace("{unit}", previewPackUnit)
+        .replace("{size}", sizeLabel);
+    }
+    if (hasTot) {
+      const totG = formatPackNumber(
+        roundWeight(previewTotalPacks * previewPackSize),
+      );
+      return t("beans.packPreview")
+        .replace("{g}", totG)
+        .replace("{unit}", previewPackUnit)
+        .replace("{size}", sizeLabel);
+    }
+    return t("beans.packHint");
+  })();
 
   return (
     <Dialog
@@ -322,36 +511,152 @@ export function BeanFormDialog({
           </Field>
         </div>
 
-        <div className="space-y-1.5">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label={t("beans.fieldWeightG")} htmlFor="bean-weight">
-              <TextInput
-                id="bean-weight"
-                type="number"
-                inputMode="decimal"
-                min="0"
-                step="0.1"
-                value={form.weight_g}
-                onChange={(e) => setField("weight_g", e.target.value)}
-                placeholder="200"
-                disabled={busy}
-              />
-            </Field>
-            <Field label={t("beans.fieldRemainingG")} htmlFor="bean-remaining">
-              <TextInput
-                id="bean-remaining"
-                type="number"
-                inputMode="decimal"
-                min="0"
-                step="0.1"
-                value={form.remaining_g}
-                onChange={(e) => setField("remaining_g", e.target.value)}
-                placeholder={isEdit ? "" : form.weight_g || "200"}
-                disabled={busy}
-              />
-            </Field>
-          </div>
-          <p className="text-xs text-ink-faint">{t("beans.weightHint")}</p>
+        <div className="space-y-3">
+          <Field label={t("beans.trackModeLabel")}>
+            <Segmented
+              ariaLabel={t("beans.trackModeLabel")}
+              value={form.track_mode}
+              onChange={(v) => setField("track_mode", v)}
+              options={trackModeOptions}
+            />
+          </Field>
+
+          {form.track_mode === "grams" ? (
+            <div className="space-y-1.5">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label={t("beans.fieldWeightG")} htmlFor="bean-weight">
+                  <TextInput
+                    id="bean-weight"
+                    type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="0.1"
+                    value={form.weight_g}
+                    onChange={(e) => setField("weight_g", e.target.value)}
+                    placeholder="200"
+                    disabled={busy}
+                  />
+                </Field>
+                <Field
+                  label={t("beans.fieldRemainingG")}
+                  htmlFor="bean-remaining"
+                >
+                  <TextInput
+                    id="bean-remaining"
+                    type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="0.1"
+                    value={form.remaining_g}
+                    onChange={(e) => setField("remaining_g", e.target.value)}
+                    placeholder={isEdit ? "" : form.weight_g || "200"}
+                    disabled={busy}
+                  />
+                </Field>
+              </div>
+              <p className="text-xs text-ink-faint">{t("beans.weightHint")}</p>
+            </div>
+          ) : (
+            <div className="space-y-3 rounded-xl border border-line bg-surface-2/60 p-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {unitPresets.map((preset) => {
+                  const active = form.pack_unit.trim() === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={active}
+                      onClick={() => setField("pack_unit", preset)}
+                      className={cx(
+                        "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors",
+                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40",
+                        active
+                          ? "border-transparent bg-ink text-paper"
+                          : "border-line bg-surface text-ink-muted hover:text-ink",
+                      )}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field
+                  label={t("beans.fieldPackUnit")}
+                  htmlFor="bean-pack-unit"
+                >
+                  <TextInput
+                    id="bean-pack-unit"
+                    data-testid="bean-pack-unit-input"
+                    maxLength={16}
+                    value={form.pack_unit}
+                    onChange={(e) => setField("pack_unit", e.target.value)}
+                    placeholder={t("beans.fieldPackUnitPlaceholder")}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field
+                  label={t("beans.fieldPackSizeG")}
+                  htmlFor="bean-pack-size"
+                >
+                  <TextInput
+                    id="bean-pack-size"
+                    data-testid="bean-pack-size-input"
+                    type="number"
+                    inputMode="decimal"
+                    min="0.1"
+                    max="500"
+                    step="0.1"
+                    value={form.pack_size_g}
+                    onChange={(e) => setField("pack_size_g", e.target.value)}
+                    placeholder="15"
+                    disabled={busy}
+                  />
+                </Field>
+                <Field
+                  label={t("beans.fieldTotalPacks")}
+                  htmlFor="bean-total-packs"
+                >
+                  <TextInput
+                    id="bean-total-packs"
+                    data-testid="bean-total-packs-input"
+                    type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="0.1"
+                    value={form.total_packs}
+                    onChange={(e) => setField("total_packs", e.target.value)}
+                    placeholder="10"
+                    disabled={busy}
+                  />
+                </Field>
+                <Field
+                  label={t("beans.fieldRemainingPacks")}
+                  htmlFor="bean-remaining-packs"
+                >
+                  <TextInput
+                    id="bean-remaining-packs"
+                    data-testid="bean-remaining-packs-input"
+                    type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="0.1"
+                    value={form.remaining_packs}
+                    onChange={(e) =>
+                      setField("remaining_packs", e.target.value)
+                    }
+                    placeholder={isEdit ? "" : form.total_packs || "10"}
+                    disabled={busy}
+                  />
+                </Field>
+              </div>
+              <p className="text-xs tabular-nums text-ink-faint">
+                {packPreviewText}
+              </p>
+            </div>
+          )}
         </div>
 
         <Field label={t("beans.fieldNotes")} htmlFor="bean-notes">
