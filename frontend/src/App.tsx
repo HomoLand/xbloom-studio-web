@@ -3,8 +3,8 @@ import { useAuth } from "./auth/AuthContext";
 import { AppShell } from "./components/AppShell";
 import { Alert, Button, Spinner } from "./components/ui";
 import { useI18n } from "./i18n/I18nContext";
+import Agent from "./pages/Agent";
 import Dashboard from "./pages/Dashboard";
-import Design from "./pages/Design";
 import History from "./pages/History";
 import Pair from "./pages/Pair";
 import RecipeEdit from "./pages/RecipeEdit";
@@ -58,7 +58,8 @@ export default function App() {
       <Route path="/pair" element={<Pair />} />
       <Route element={<AppShell />}>
         <Route path="/" element={<Dashboard />} />
-        <Route path="/design" element={<Design />} />
+        <Route path="/agent" element={<Agent />} />
+        <Route path="/design" element={<Navigate to="/agent" replace />} />
         <Route path="/recipes" element={<Recipes />} />
         <Route path="/recipes/edit" element={<RecipeEdit />} />
         <Route path="/tools" element={<Tools />} />

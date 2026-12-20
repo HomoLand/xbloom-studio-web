@@ -23,9 +23,9 @@ PVE Host (BlueZ + /run/dbus)
 
 ### Security & Signal Contract
 
-- **Environment isolation**: AI provider keys in `/etc/xbloom-studio/design.env`
-  are passed **only** to `xbloom-web`. Neither `xbloom-bridge` nor
-  `xbloom-bridge stop` receives `design.env`.
+- **Environment isolation**: The optional legacy `design.env` is passed only to
+  `xbloom-web` for supervisor compatibility. The web service no longer uses AI
+  provider credentials. Remove obsolete provider settings when upgrading.
 - **Mandatory privilege drop**: If any of `setgroups`, `setgid`, or `setuid`
   fails, the supervisor logs an error and exits non-zero immediately — it never
   continues running as root.
@@ -56,6 +56,7 @@ PVE Host (BlueZ + /run/dbus)
 
    ```ini
    XBLOOM_STATE_DIR=/var/lib/xbloom-studio
+   XBLOOM_KNOWLEDGE_DIR=/opt/xbloom-studio/current/knowledge
    XBLOOM_ASSETS_DIR=/opt/xbloom-studio/current/knowledge/assets
    XBLOOM_FRONTEND_DIR=/opt/xbloom-studio/current/frontend/dist
    XBLOOM_WEB_MODE=lan
@@ -67,8 +68,9 @@ PVE Host (BlueZ + /run/dbus)
    BLEAK_DBUS_AUTH_UID=100999
    ```
 
-   Optionally create `/etc/xbloom-studio/design.env` (root-owned, mode `0600`)
-   for AI recipe design provider credentials.
+   Forward `Authorization` unchanged for `/api/mcp` and `/api/mcp/`. Both paths
+   require an agent Bearer token in LAN mode even when browser pairing is off.
+   Check `/api/mcp/info` with normal browser auth to verify the knowledge bundle.
 
 ## Building the OCI Tarball
 

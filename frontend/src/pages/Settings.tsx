@@ -38,13 +38,6 @@ import {
   writeAccountPrefs,
 } from "../lib/accountPrefs";
 import {
-  clearAiConfig,
-  isAiConfigured,
-  readAiConfig,
-  writeAiConfig,
-  type AiConfig,
-} from "../lib/aiConfig";
-import {
   formatTwoWaySyncSummary,
   syncCloudRecipesTwoWay,
 } from "../lib/cloudRecipeSync";
@@ -87,8 +80,6 @@ export default function Settings() {
   } = useMachine();
   const [bleBusy, setBleBusy] = useState(false);
   const [bleActionError, setBleActionError] = useState<string | null>(null);
-  const [aiForm, setAiForm] = useState<AiConfig>(() => readAiConfig());
-  const [aiMsg, setAiMsg] = useState<string | null>(null);
   const [weightUnit, setWeightUnit] = useState<"ml" | "g" | "oz">("g");
   const [tempUnit, setTempUnit] = useState<"C" | "F">("C");
   const [waterSource, setWaterSource] = useState<"tank" | "tap">("tank");
@@ -242,26 +233,6 @@ export default function Settings() {
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [serverAiModel, setServerAiModel] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (mode === "static") {
-      setServerAiModel(null);
-      return;
-    }
-    let cancelled = false;
-    void api
-      .designConfig()
-      .then((cfg) => {
-        if (!cancelled && cfg?.model) setServerAiModel(cfg.model);
-      })
-      .catch(() => {
-        if (!cancelled) setServerAiModel(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [mode]);
 
   const loadSessions = useCallback(async () => {
     if (mode === "static") {
@@ -607,84 +578,17 @@ export default function Settings() {
               </button>
             </div>
 
-            {serverAiModel ? (
-              <div className="border-t border-line pt-3">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <StatusPill tone="green">
-                    {t("settings.aiServerReady").replace(
-                      "{model}",
-                      serverAiModel,
-                    )}
-                  </StatusPill>
-                </div>
-                <details className="mt-2">
-                  <summary className="cursor-pointer text-xs text-ink-muted hover:text-ink">
-                    {t("settings.aiOverrideHint")}
-                  </summary>
-                  <div className="mt-3 space-y-3">
-                    <Field label={t("settings.baseUrl")} htmlFor="ai-base">
-                      <TextInput
-                        id="ai-base"
-                        value={aiForm.baseUrl}
-                        placeholder="https://api.openai.com/v1"
-                        onChange={(e) =>
-                          setAiForm((s) => ({ ...s, baseUrl: e.target.value }))
-                        }
-                        autoComplete="off"
-                      />
-                    </Field>
-                    <Field label={t("settings.apiKey")} htmlFor="ai-key">
-                      <TextInput
-                        id="ai-key"
-                        type="password"
-                        value={aiForm.apiKey}
-                        placeholder="sk-..."
-                        onChange={(e) =>
-                          setAiForm((s) => ({ ...s, apiKey: e.target.value }))
-                        }
-                        autoComplete="off"
-                      />
-                    </Field>
-                    <Field label={t("settings.model")} htmlFor="ai-model">
-                      <TextInput
-                        id="ai-model"
-                        value={aiForm.model}
-                        placeholder="gpt-4o-mini"
-                        onChange={(e) =>
-                          setAiForm((s) => ({ ...s, model: e.target.value }))
-                        }
-                        autoComplete="off"
-                      />
-                    </Field>
-                    {aiMsg ? <Alert tone="green">{aiMsg}</Alert> : null}
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        onClick={() => {
-                          writeAiConfig(aiForm);
-                          setAiForm(readAiConfig());
-                          setAiMsg(t("settings.aiSaved"));
-                        }}
-                      >
-                        {t("settings.saveAi")}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => {
-                          clearAiConfig();
-                          setAiForm(readAiConfig());
-                          setAiMsg(null);
-                        }}
-                      >
-                        {t("settings.clearAi")}
-                      </Button>
-                    </div>
-                  </div>
-                </details>
-              </div>
-            ) : null}
+            <div className="flex items-center justify-between gap-4 border-t border-line pt-4">
+              <p className="text-xs leading-relaxed text-ink-muted">
+                {t("settings.agentMovedNote")}
+              </p>
+              <Link
+                to="/agent"
+                className="shrink-0 text-xs font-medium text-brand hover:underline"
+              >
+                {t("settings.openAgent")}
+              </Link>
+            </div>
 
             {driver === "web-bluetooth" ? (
               <div className="border-t border-line pt-4">
@@ -770,78 +674,6 @@ export default function Settings() {
             ) : null}
           </div>
         </Panel>
-
-        {!serverAiModel ? (
-          <Panel title={t("settings.ai")}>
-            <p className="mb-3 text-sm text-ink-muted">{t("settings.aiHint")}</p>
-            <div className="space-y-3">
-              <Field label={t("settings.baseUrl")} htmlFor="ai-base">
-                <TextInput
-                  id="ai-base"
-                  value={aiForm.baseUrl}
-                  placeholder="https://api.openai.com/v1"
-                  onChange={(e) =>
-                    setAiForm((s) => ({ ...s, baseUrl: e.target.value }))
-                  }
-                  autoComplete="off"
-                />
-              </Field>
-              <Field label={t("settings.apiKey")} htmlFor="ai-key">
-                <TextInput
-                  id="ai-key"
-                  type="password"
-                  value={aiForm.apiKey}
-                  placeholder="sk-..."
-                  onChange={(e) =>
-                    setAiForm((s) => ({ ...s, apiKey: e.target.value }))
-                  }
-                  autoComplete="off"
-                />
-              </Field>
-              <Field label={t("settings.model")} htmlFor="ai-model">
-                <TextInput
-                  id="ai-model"
-                  value={aiForm.model}
-                  placeholder="gpt-4o-mini"
-                  onChange={(e) =>
-                    setAiForm((s) => ({ ...s, model: e.target.value }))
-                  }
-                  autoComplete="off"
-                />
-              </Field>
-              {aiMsg ? <Alert tone="green">{aiMsg}</Alert> : null}
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => {
-                    writeAiConfig(aiForm);
-                    setAiForm(readAiConfig());
-                    setAiMsg(t("settings.aiSaved"));
-                  }}
-                >
-                  {t("settings.saveAi")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => {
-                    clearAiConfig();
-                    setAiForm(readAiConfig());
-                    setAiMsg(null);
-                  }}
-                >
-                  {t("settings.clearAi")}
-                </Button>
-                <StatusPill tone={isAiConfigured(aiForm) ? "green" : "neutral"}>
-                  {isAiConfigured(aiForm)
-                    ? t("settings.configured")
-                    : t("settings.notSet")}
-                </StatusPill>
-              </div>
-            </div>
-          </Panel>
-        ) : null}
 
         {mode !== "static" && config?.pairing_required ? (
           <Panel

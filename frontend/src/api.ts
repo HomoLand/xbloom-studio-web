@@ -348,7 +348,7 @@ function isPairExchange(path: string, method: string): boolean {
 async function request<T>(
   path: string,
   init: RequestInit = {},
-  opts?: { json?: boolean; csrfExempt?: boolean; raw?: boolean },
+  opts?: { json?: boolean; csrfExempt?: boolean; includeCsrf?: boolean; raw?: boolean },
 ): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -359,9 +359,9 @@ async function request<T>(
     }
   }
 
-  // Double-submit CSRF for authenticated mutations (never empty header; never on pair).
+  // Double-submit CSRF for authenticated mutations (or explicitly CSRF-gated GETs like /auth/tokens).
   if (
-    isMutating(method) &&
+    (opts?.includeCsrf || isMutating(method)) &&
     !opts?.csrfExempt &&
     !isPairExchange(path, method)
   ) {
@@ -425,10 +425,6 @@ function postJson<T>(path: string, body: unknown, opts?: { csrfExempt?: boolean 
   );
 }
 
-function postForm<T>(path: string, form: FormData): Promise<T> {
-  return request<T>(path, { method: "POST", body: form }, { json: false });
-}
-
 // ---------------------------------------------------------------------------
 // Domain types - auth
 // ---------------------------------------------------------------------------
@@ -479,79 +475,49 @@ export type SessionsListResult = {
 };
 
 // ---------------------------------------------------------------------------
-// Domain types - design
+// Domain types - agent tokens & remote MCP
 // ---------------------------------------------------------------------------
 
-export type DesignMode = "vision" | "text";
-export type BeverageHint = "coffee" | "tea";
+export type AgentTokenScope = "library" | "control";
 
-export type DesignImageDataFate = {
-  original_image_stored: boolean;
-  when_image_attached: {
-    image_bytes_leave_machine: boolean;
-    ocr_text_leave_machine: boolean;
-  };
-  summary: string;
+export type AgentTokenRecord = {
+  token_id: string;
+  label: string;
+  scope: AgentTokenScope;
+  created_at: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
 };
 
-export type DesignPublicConfig = {
-  provider: string;
-  model: string;
-  design_mode: DesignMode;
-  reasoning_effort: string | null;
-  web_search: boolean;
-  image_data_fate: DesignImageDataFate;
+export type AgentTokenListResult = {
+  tokens: AgentTokenRecord[];
 };
 
-export type DesignEvidenceItem = {
-  source: string;
-  claim: string;
-  value?: string | null;
+export type AgentTokenCreateBody = {
+  label: string;
+  scope?: AgentTokenScope;
+  expires_in_days?: number | null;
 };
 
-export type DesignValidationErrorItem = {
-  code?: string;
-  message?: string;
-  path?: string;
-  [key: string]: unknown;
+export type AgentTokenCreateResult = {
+  token: string;
+  record: AgentTokenRecord;
 };
 
-export type DesignValidation = {
-  valid: boolean;
-  errors: DesignValidationErrorItem[];
-  beverage?: string | null;
-  repaired?: boolean;
+export type AgentTokenRevokeResult = {
+  revoked: boolean;
+  token_id: string;
+  revoked_at: string | null;
 };
 
-export type DesignProvenance = {
-  provider: string;
-  model: string;
-  knowledge_version: string;
-  knowledge_content_hash: string;
-  knowledge_source: "bundle" | "dev_root" | string;
-  prompt_template_version: string;
-  schema_version: string;
-  candidate_hash: string;
-  design_mode?: string | null;
-  repaired?: boolean | null;
-  used_image: boolean;
-  used_ocr?: boolean | null;
-};
-
-export type DesignResult = {
-  recipe_candidate: RecipeContent;
-  design_rationale: string;
-  evidence: DesignEvidenceItem[];
-  validation: DesignValidation;
-  provenance: DesignProvenance;
-  web_sources?: DesignSource[];
-};
-
-export type DesignSource = { title: string; url: string; summary: string };
-
-export type DesignJsonRequest = {
-  text: string;
-  beverage?: BeverageHint | null;
+export type McpInfoResult = {
+  endpoint: string;
+  transport: string;
+  scopes: AgentTokenScope[];
+  knowledge_loaded: boolean;
+  knowledge_version: string | null;
+  resources: string[];
 };
 
 // ---------------------------------------------------------------------------
@@ -618,14 +584,17 @@ export type RecipeValidateResult =
       kind: string;
       storage_kind: string;
       content: RecipeContent;
+      summary?: Record<string, unknown>;
     }
   | {
       valid: false;
-      error: {
-        category: string;
-        message: string;
-        type?: string;
-      };
+      error:
+        | string
+        | {
+            category?: string;
+            message?: string;
+            type?: string;
+          };
     };
 
 export type CloudSyncMeta = {
@@ -685,28 +654,6 @@ export type RecipeRevisionsResult = {
 export type RecipeCreateResult = {
   recipe: RecipeRecord;
   revision: RecipeRevision;
-};
-
-export type FromDesignBody = {
-  recipe_candidate: RecipeContent;
-  design_rationale: string;
-  evidence: DesignEvidenceItem[];
-  provenance: {
-    provider: string;
-    model: string;
-    knowledge_version: string;
-    knowledge_content_hash: string;
-    knowledge_source: "bundle" | "dev_root";
-    prompt_template_version: string;
-    schema_version: string;
-    candidate_hash: string;
-    design_mode?: string | null;
-    repaired?: boolean | null;
-    used_image: boolean;
-    used_ocr?: boolean | null;
-  };
-  name?: string | null;
-  tags?: string[] | null;
 };
 
 export type RecipeTemplate = {
@@ -1105,14 +1052,17 @@ export const api = {
     ),
   logout: () => postJson<{ logged_out: boolean }>("/auth/logout", {}),
 
-  // Design
-  designConfig: () => get<DesignPublicConfig>("/design/config"),
-  designJson: (body: DesignJsonRequest) => postJson<DesignResult>("/design", body),
-  designMultipart: (form: FormData) => postForm<DesignResult>("/design", form),
-  designStream: (form: FormData, signal: AbortSignal) => request<Response>(
-    "/design", { method: "POST", body: form, signal, headers: { Accept: "text/event-stream" } },
-    { json: false, raw: true },
-  ),
+  // Agent tokens & Remote MCP
+  listAgentTokens: () =>
+    request<AgentTokenListResult>("/auth/tokens", { method: "GET" }, { includeCsrf: true }),
+  createAgentToken: (body: AgentTokenCreateBody) =>
+    postJson<AgentTokenCreateResult>("/auth/tokens", body),
+  revokeAgentToken: (tokenId: string) =>
+    postJson<AgentTokenRevokeResult>(
+      `/auth/tokens/${encodeURIComponent(tokenId)}/revoke`,
+      {},
+    ),
+  mcpInfo: () => get<McpInfoResult>("/mcp/info"),
 
   // Recipes (content / revision ids only - no paths)
   listRecipes: (params?: {
@@ -1135,12 +1085,13 @@ export const api = {
     get<RecipeGetResult>(`/recipes/${encodeURIComponent(recipeId)}`),
   listRevisions: (recipeId: string) =>
     get<RecipeRevisionsResult>(`/recipes/${encodeURIComponent(recipeId)}/revisions`),
-  validateRecipe: (content: RecipeContent) =>
+  validateRecipe: (content: RecipeContent | Record<string, unknown> | string) =>
     postJson<RecipeValidateResult>("/recipes/validate", { content }),
   createRecipe: (body: {
     content: RecipeContent;
     name?: string | null;
     tags?: string[] | null;
+    bean_id?: string | null;
     provenance?: Record<string, unknown> | null;
   }) => postJson<RecipeCreateResult>("/recipes", body),
   createRevision: (
@@ -1157,8 +1108,6 @@ export const api = {
       `/recipes/${encodeURIComponent(recipeId)}/revisions`,
       body,
     ),
-  fromDesign: (body: FromDesignBody) =>
-    postJson<RecipeCreateResult>("/recipes/from-design", body),
   archiveRecipe: (recipeId: string, expectedLatestRevisionId: string) =>
     postJson<{ recipe: RecipeRecord }>(
       `/recipes/${encodeURIComponent(recipeId)}/archive`,

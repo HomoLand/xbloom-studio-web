@@ -4,8 +4,8 @@ import {
   History as HistoryIcon,
   LayoutDashboard,
   Moon,
+  Plug,
   Settings,
-  Sparkles,
   Sun,
   Wrench,
 } from "lucide-react";
@@ -28,7 +28,7 @@ export function AppShell() {
 
   const NAV_ITEMS = [
     { to: "/", label: t("nav.dashboard"), icon: LayoutDashboard, end: true as const },
-    { to: "/design", label: t("nav.design"), icon: Sparkles, end: false as const },
+    { to: "/agent", label: t("nav.agent"), icon: Plug, end: false as const },
     { to: "/recipes", label: t("nav.recipes"), icon: Beaker, end: false as const },
     { to: "/tools", label: t("nav.tools"), icon: Wrench, end: false as const },
     { to: "/history", label: t("nav.history"), icon: HistoryIcon, end: false as const },

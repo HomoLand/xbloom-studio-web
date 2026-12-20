@@ -1,13 +1,12 @@
 /**
  * Phase C9 Playwright coverage:
- * LAN auth, design upload/edit/save, OCC, full brew lifecycle, reload recovery,
+ * LAN auth, recipe import/edit/save, OCC, full brew lifecycle, reload recovery,
  * stale workflow acknowledgement, prior disconnect isolation, desktop/mobile smoke.
  */
 
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import {
   assertNoHorizontalOverflow,
-  BAG_IMAGE,
   BOOTSTRAP_ORIGIN,
   createPairingToken,
   e2eComplete,
@@ -27,42 +26,97 @@ import {
 
 test.describe.configure({ mode: "serial" });
 
-async function generateEditAndSave(page: Page): Promise<void> {
-  await page.goto("/design");
-  await expect(page.getByRole("heading", { name: /design/i })).toBeVisible();
+const E2E_RECIPE_PAYLOAD = {
+  name: "E2E Ethiopia Washed",
+  kind: "hot" as const,
+  dripper: "Omni Dripper 2",
+  dose_g: 15,
+  grind: 60,
+  ratio: 16,
+  water_ml: 240,
+  note: "Ethiopia Yirgacheffe washed. E2E fixture.",
+  pours: [
+    {
+      label: "Bloom",
+      ml: 45,
+      temp_c: 93,
+      pattern: "spiral" as const,
+      vibration: "after" as const,
+      pause_s: 30,
+      rpm: 90,
+      flow_ml_s: 3.2,
+    },
+    {
+      label: "Pour 2",
+      ml: 100,
+      temp_c: 92,
+      pattern: "circular" as const,
+      vibration: "none" as const,
+      pause_s: 15,
+      rpm: 90,
+      flow_ml_s: 3.2,
+    },
+    {
+      label: "Pour 3",
+      ml: 95,
+      temp_c: 90,
+      pattern: "spiral" as const,
+      vibration: "none" as const,
+      pause_s: 20,
+      rpm: 90,
+      flow_ml_s: 3.0,
+    },
+  ],
+};
 
-  await page.locator('input[type="file"]').first().setInputFiles(BAG_IMAGE);
-  await expect(page.getByAltText(/selected bag|recipe image/i)).toBeVisible();
+async function createAndSelectRecipe(page: Page): Promise<{
+  recipeId: string;
+  revisionId: string;
+}> {
+  const created = await page.evaluate(async (content) => {
+    const csrfMatch = document.cookie.match(/(?:^|;\s*)xbloom_csrf=([^;]+)/);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (csrfMatch) {
+      headers["X-CSRF-Token"] = decodeURIComponent(csrfMatch[1]!);
+    }
+    const res = await fetch("/api/recipes", {
+      method: "POST",
+      headers,
+      credentials: "include",
+      body: JSON.stringify({ content, name: content.name }),
+    });
+    if (!res.ok) {
+      throw new Error(`POST /api/recipes failed: ${res.status} ${await res.text()}`);
+    }
+    return (await res.json()) as {
+      recipe: { recipe_id: string };
+      revision: { revision_id: string };
+    };
+  }, E2E_RECIPE_PAYLOAD);
 
-  await page.locator("#design-text").fill(
-    "Ethiopia Yirgacheffe washed. Bright citrus, clean finish. E2E fixture.",
-  );
-  await page.getByRole("button", { name: /generate candidate/i }).click();
+  const recipeId = created.recipe.recipe_id;
+  const revisionId = created.revision.revision_id;
 
-  await expect(page.getByText(/valid candidate/i)).toBeVisible({ timeout: 60_000 });
-  // Name lives in the domain editor input value (not a plain text node).
-  await expect(page.locator("#coffee-name")).toHaveValue(/E2E Ethiopia Washed/i);
-
-  // Domain control edit that keeps core math consistent (grind, not dose*ratio).
-  await page.locator("#coffee-grind").fill("60");
-  await page.locator("#coffee-grind").blur();
-  await expect(page.getByText(/^valid$/i).first()).toBeVisible({ timeout: 25_000 });
-
-  await page.getByRole("button", { name: /save revision/i }).click();
-  await expect(page.getByText(/saved/i).first()).toBeVisible({ timeout: 30_000 });
+  await page.goto(`/recipes?selected=${encodeURIComponent(recipeId)}`);
+  await expect(page.getByText(/E2E Ethiopia Washed/i).first()).toBeVisible({
+    timeout: 15_000,
+  });
+  return { recipeId, revisionId };
 }
 
-async function brewFromDesignPage(page: Page): Promise<{
+async function brewFromRecipesPage(page: Page): Promise<{
   workflowId: string;
   revisionId: string;
 }> {
-  const brewBtn = page.getByRole("button", { name: /brew saved revision/i });
+  const brewBtn = page.getByRole("button", { name: /brew this recipe|brew saved revision|冲泡此配方/i }).first();
   await expect(brewBtn).toBeEnabled({ timeout: 15_000 });
   await brewBtn.click();
-  await expect(page.getByText(/confirm brew/i)).toBeVisible();
+  await expect(page.getByText(/confirm brew|确认冲煮/i)).toBeVisible();
   // Final snapshot confirmation is visible in the dialog.
-  await expect(page.getByText(/dose/i).first()).toBeVisible();
-  await expect(page.getByText(/pours/i).first()).toBeVisible();
+  await expect(page.getByText(/dose|粉量/i).first()).toBeVisible();
+  await expect(page.getByText(/pours|注水/i).first()).toBeVisible();
 
   const startBtn = page.getByRole("button", {
     name: /confirm and start brew|load and start|确认并开始/i,
@@ -71,7 +125,7 @@ async function brewFromDesignPage(page: Page): Promise<{
   await startBtn.click();
 
   // Dashboard after start (root path).
-  await expect(page.getByRole("heading", { name: /dashboard/i })).toBeVisible({
+  await expect(page.getByRole("heading", { name: /dashboard|仪表盘/i })).toBeVisible({
     timeout: 30_000,
   });
   await expect
@@ -101,11 +155,14 @@ test.describe("Phase C9 E2E", () => {
     const request = page.request;
     await ensurePaired(page, request);
 
-    for (const path of ["/", "/design", "/recipes", "/history", "/settings"]) {
+    for (const path of ["/", "/agent", "/recipes", "/history", "/settings"]) {
       await page.goto(path);
       await expect(page.locator("main").or(page.locator("body"))).toBeVisible();
       await assertNoHorizontalOverflow(page);
     }
+    // Legacy /design bookmark redirects cleanly to /agent.
+    await page.goto("/design");
+    await expect(page).toHaveURL(/\/agent$/);
   });
 
   test("2) real LAN auth: bootstrap pair + session CSRF mutation", async ({
@@ -134,7 +191,7 @@ test.describe("Phase C9 E2E", () => {
     ).toBeVisible({ timeout: 15_000 });
   });
 
-  test("3-6) design upload, edit, save, brew lifecycle, ledger, history", async ({
+  test("3-6) recipe import/save, brew lifecycle, ledger, history", async ({
     page,
     request,
   }) => {
@@ -145,17 +202,10 @@ test.describe("Phase C9 E2E", () => {
     // claim release failure (requirement 9).
     await e2ePriorDisconnectError(request, "prior workflow gatt close failed");
 
-    await generateEditAndSave(page);
-
-    const afterDesign = await e2eGetLedger(request);
-    expect(afterDesign.provider_calls.length).toBeGreaterThanOrEqual(1);
-    const call = afterDesign.provider_calls[afterDesign.provider_calls.length - 1]!;
-    expect(call.model).toBe("grok-4.5");
-    expect(call.has_image).toBe(true);
-    expect(call.image_data_url_prefix).toMatch(/^data:image\/(png|jpeg);base64,/);
+    await createAndSelectRecipe(page);
 
     await e2eResetLedger(request);
-    const { workflowId, revisionId } = await brewFromDesignPage(page);
+    const { workflowId, revisionId } = await brewFromRecipesPage(page);
 
     // Exact workflow id tracked on Dashboard (may appear in several rows).
     await expect(
@@ -219,8 +269,8 @@ test.describe("Phase C9 E2E", () => {
     await ensurePaired(page, request);
     await e2eResetLedger(request);
 
-    await generateEditAndSave(page);
-    const { workflowId } = await brewFromDesignPage(page);
+    await createAndSelectRecipe(page);
+    const { workflowId } = await brewFromRecipesPage(page);
 
     await e2eTelemetry(request, {
       dispensed_water_ml: 40,
@@ -258,8 +308,8 @@ test.describe("Phase C9 E2E", () => {
     await ensurePaired(page, request);
     await e2eResetLedger(request);
 
-    await generateEditAndSave(page);
-    const { workflowId: oldId, revisionId } = await brewFromDesignPage(page);
+    await createAndSelectRecipe(page);
+    const { workflowId: oldId, revisionId } = await brewFromRecipesPage(page);
     await e2eComplete(request, { result: "completed" });
     await waitForBleReleased(page);
 
@@ -324,8 +374,8 @@ test.describe("Phase C9 E2E", () => {
       Date.now() / 1000 - 7200,
     );
 
-    await generateEditAndSave(page);
-    await brewFromDesignPage(page);
+    await createAndSelectRecipe(page);
+    await brewFromRecipesPage(page);
     await e2eComplete(request, { result: "completed", release: true });
     await waitForBleReleased(page);
     await expect(page.getByText(/BLE release failed/i)).toHaveCount(0);
@@ -353,7 +403,7 @@ test.describe("Phase C9 E2E", () => {
     await pairBrowser(pageB, pairing_url);
 
     // Create a shared recipe from A.
-    await generateEditAndSave(pageA);
+    await createAndSelectRecipe(pageA);
 
     // Both open Recipes and select the same recipe.
     await pageA.goto("/recipes");

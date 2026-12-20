@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from public_contract import SafeValidationRoute
 from web_security.config import WebSecurityConfig, is_local_bootstrap_peer
@@ -19,7 +19,7 @@ from web_security.errors import (
     pairing_rate_limited,
 )
 from web_security.middleware import peer_host
-from web_security.store import AuthStore, AuthenticatedSession, SessionSecrets
+from web_security.store import AuthenticatedSession, AuthStore, SessionSecrets
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +114,37 @@ def _clear_session_cookies(response: Response, cfg: WebSecurityConfig) -> None:
     )
 
 
+class AgentTokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    scope: Literal["library", "control"] = "library"
+    expires_in_days: int | None = Field(default=None, strict=True, ge=1, le=3650)
+
+
+# WebSecurityMiddleware enforces the token-management gate, including on GET,
+# and sets Cache-Control: no-store for every /api/auth response.
+@router.get("/tokens")
+def list_agent_tokens(request: Request) -> dict[str, Any]:
+    return {"tokens": _store(request).list_agent_tokens()}
+
+
+@router.post("/tokens")
+def create_agent_token(request: Request, body: AgentTokenRequest) -> dict[str, Any]:
+    session = _session(request)
+    return _store(request).create_agent_token(
+        **body.model_dump(), created_by_session_id=session.session_id if session else None,
+    )
+
+
+@router.post("/tokens/{token_id}/revoke")
+def revoke_agent_token(token_id: str, request: Request) -> dict[str, Any]:
+    result = _store(request).revoke_agent_token(token_id)
+    if result is None:
+        raise SecurityError("agent token not found", code="not_found", category="not_found", status_code=404)
+    return result
+
+
 @router.get("/config")
 def auth_config(request: Request) -> dict[str, Any]:
     """Truthful mode/config report (no secrets)."""
@@ -151,7 +182,7 @@ def pairing_new(
     via_proxy = bool(getattr(request.state, "web_via_trusted_proxy", False))
 
     direct_local = is_local_bootstrap_peer(host) and not via_proxy
-    if cfg.pairing_required and not direct_local and session is None:
+    if cfg.is_lan and not direct_local and session is None:
         raise auth_required("pairing creation requires loopback bootstrap or a session")
 
     record = store.create_pairing(

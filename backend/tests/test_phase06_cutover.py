@@ -49,7 +49,8 @@ def test_main_source_has_no_skill_script_walk():
 def test_main_source_and_app_use_lifespan_not_on_event():
     """FastAPI lifespan, no deprecated @app.on_event."""
     src = _read(BACKEND_DIR / "main.py")
-    assert "lifespan=lifespan" in src
+    assert "lifespan=combined_lifespan" in src
+    assert "inner = lifespan_handler or lifespan" in src
     assert "@asynccontextmanager" in src
     assert "async def lifespan" in src
     assert "@app.on_event" not in src
@@ -283,7 +284,8 @@ def test_requirements_runtime_every_package_line_is_exact_pin():
             f"requirements-runtime package line must be exact == pin, got: {line!r}"
         )
     package_names = {line.split("==", 1)[0].lower() for line in runtime_pkgs}
-    assert {"fastapi", "mcp", "pillow", "python-multipart", "starlette"} <= package_names
+    assert {"fastapi", "mcp", "python-multipart", "starlette"} <= package_names
+    assert package_names.isdisjoint({"pillow", "jsonschema", "pytesseract"})
 
 
 # ---------------------------------------------------------------------------
@@ -292,31 +294,23 @@ def test_requirements_runtime_every_package_line_is_exact_pin():
 
 
 def test_lifespan_startup_calls_helper_once_shutdown_does_not_stop_bridge():
-    """lifespan awaits _ensure_bridge_daemon once; shutdown may close design only.
-
-    Shutdown must never stop the independent bridge daemon. Closing the lazily
-    owned design httpx client is allowed.
-    """
+    """Ensure once; shutdown must never stop the independent bridge daemon."""
     import main as main_mod
     from unittest.mock import AsyncMock
 
     ensure_mock = AsyncMock()
     stop_mock = MagicMock(name="stop_bridge_daemon")
-    close_design_mock = AsyncMock()
 
-    with patch.object(main_mod, "_ensure_bridge_daemon", ensure_mock):
-        with patch.object(main_mod, "close_design_service", close_design_mock):
-            with patch.object(main_mod, "stop_bridge_daemon", stop_mock, create=True):
+    async def _run() -> None:
+        async with main_mod.lifespan(main_mod.app):
+            ensure_mock.assert_awaited_once_with()
 
-                async def _run() -> None:
-                    async with main_mod.lifespan(main_mod.app):
-                        ensure_mock.assert_awaited_once_with()
-                    ensure_mock.assert_awaited_once_with()
-
-                asyncio.run(_run())
+    with patch.object(main_mod, "_ensure_bridge_daemon", ensure_mock), patch.object(
+        main_mod, "stop_bridge_daemon", stop_mock, create=True
+    ):
+        asyncio.run(_run())
 
     ensure_mock.assert_awaited_once_with()
-    close_design_mock.assert_awaited_once_with()
     stop_mock.assert_not_called()
 
     src = _read(BACKEND_DIR / "main.py")
@@ -327,7 +321,6 @@ def test_lifespan_startup_calls_helper_once_shutdown_does_not_stop_bridge():
     assert "await _ensure_bridge_daemon()" in lifespan_body
     before_yield, after_yield = lifespan_body.split("yield", 1)
     assert "await _ensure_bridge_daemon()" in before_yield
-    assert "await close_design_service()" in after_yield
     assert "stop_bridge" not in after_yield
     assert "ensure_bridge_daemon" not in after_yield
 

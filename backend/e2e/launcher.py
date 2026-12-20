@@ -23,7 +23,6 @@ import argparse
 import logging
 import os
 import secrets
-import sys
 import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -33,11 +32,7 @@ from typing import Any, AsyncIterator
 from fastapi import APIRouter, FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from design.config import DesignConfig
-from design.routes import set_design_service
-from design.service import DesignService
 from e2e.fake_bridge import FakeBridge, install_fake_bridge
-from e2e.fake_provider import FakeOpenAICompatibleProvider
 from web_security import AuthStore, WebSecurityConfig
 from web_security.config import parse_trusted_proxies
 
@@ -55,7 +50,6 @@ class E2ERuntime:
     """Holds process-local fakes and config for one E2E server process."""
 
     bridge: FakeBridge
-    provider: FakeOpenAICompatibleProvider
     token: str
     public_origin: str
     public_host: str
@@ -148,11 +142,9 @@ def _build_control_router() -> APIRouter:
     ):
         _require_e2e_token(x_xbloom_e2e_token)
         bridge = get_runtime().bridge
-        provider = get_runtime().provider
         return {
             "ledger": bridge.ledger_snapshot(),
             "counts": bridge.ledger_counts(),
-            "provider_calls": provider.call_snapshot(),
         }
 
     @router.post("/ledger/reset")
@@ -301,34 +293,6 @@ def _set_header(
     return out
 
 
-def _resolve_knowledge_dev_root() -> Path:
-    env = os.environ.get("XBLOOM_KNOWLEDGE_DEV_ROOT", "").strip()
-    if env:
-        return Path(env).expanduser().resolve()
-    # Sibling brew checkout (local development layout).
-    sibling = (
-        Path(__file__).resolve().parents[2].parent
-        / "xbloom-studio-brew"
-        / "skills"
-        / "xbloom-studio-brew"
-    )
-    if sibling.is_dir():
-        return sibling
-    raise RuntimeError(
-        "XBLOOM_KNOWLEDGE_DEV_ROOT is required for E2E when sibling brew skill is absent"
-    )
-
-
-def _resolve_assets_dir(knowledge_root: Path) -> Path:
-    env = os.environ.get("XBLOOM_ASSETS_DIR", "").strip()
-    if env:
-        return Path(env).expanduser().resolve()
-    assets = knowledge_root / "assets"
-    if assets.is_dir():
-        return assets
-    raise RuntimeError("XBLOOM_ASSETS_DIR not set and knowledge assets/ missing")
-
-
 def _prefer_e2e_routes_before_spa(app: FastAPI) -> None:
     """Move ``/__e2e__`` routes ahead of the SPA catch-all."""
 
@@ -363,20 +327,6 @@ def create_e2e_app(
     state_dir.mkdir(parents=True, exist_ok=True)
     os.environ["XBLOOM_STATE_DIR"] = str(state_dir)
 
-    knowledge_root = _resolve_knowledge_dev_root()
-    assets_dir = _resolve_assets_dir(knowledge_root)
-    os.environ["XBLOOM_ASSETS_DIR"] = str(assets_dir)
-    # Design knowledge: use explicit dev root (validated by design service).
-    os.environ["XBLOOM_KNOWLEDGE_DEV_ROOT"] = str(knowledge_root)
-    os.environ.pop("XBLOOM_KNOWLEDGE_DIR", None)
-
-    # Design env for public config surface; provider is injected, not remote.
-    os.environ["XBLOOM_LLM_PROVIDER"] = "openai-compatible"
-    os.environ["XBLOOM_LLM_BASE_URL"] = "http://127.0.0.1:9/v1"  # never dialed
-    os.environ["XBLOOM_LLM_MODEL"] = "grok-4.5"
-    os.environ["XBLOOM_LLM_API_KEY"] = "e2e-not-a-real-key"
-    os.environ["XBLOOM_DESIGN_MODE"] = "vision"
-
     public_origin = f"https://{public_host}:{port}"
     os.environ["XBLOOM_WEB_MODE"] = "lan"
     os.environ["XBLOOM_PUBLIC_ORIGIN"] = public_origin
@@ -404,20 +354,6 @@ def create_e2e_app(
     auth_store = AuthStore(db_path=state_dir / "web" / "web_auth.sqlite3")
 
     bridge = FakeBridge()
-    provider = FakeOpenAICompatibleProvider(model="grok-4.5", expected_model="grok-4.5")
-
-    design_config = DesignConfig(
-        provider="openai-compatible",
-        base_url="http://127.0.0.1:9/v1",
-        model="grok-4.5",
-        api_key="e2e-not-a-real-key",
-        design_mode="vision",
-        knowledge_dir=None,
-        knowledge_dev_root=str(knowledge_root),
-    )
-    design_service = DesignService(design_config, provider=provider)
-    design_service.initialize()
-    set_design_service(design_service)
 
     # Import main after env is set so SPA path and config resolve correctly.
     import bridge_client as bridge_client_mod
@@ -427,13 +363,8 @@ def create_e2e_app(
 
     @asynccontextmanager
     async def e2e_lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        # No ensure_bridge_daemon, no real design network, no BLE.
-        set_design_service(design_service)
-        try:
-            yield
-        finally:
-            await design_service.aclose()
-            set_design_service(None)
+        # No ensure_bridge_daemon and no BLE.
+        yield
 
     app = main_mod.create_app(
         web_config=web_config,
@@ -449,7 +380,6 @@ def create_e2e_app(
     # in ordinary imports - they are only attached on this factory's instance.
     runtime = E2ERuntime(
         bridge=bridge,
-        provider=provider,
         token=token,
         public_origin=public_origin,
         public_host=public_host,

@@ -447,26 +447,3 @@ export function classifyOperationalError(
     status: f.status,
   };
 }
-
-/**
- * Design-page oriented recovery string (compatible with existing Design UX).
- */
-export function designErrorRecovery(e: unknown): string | null {
-  const c = classifyOperationalError(e, { context: "Design" });
-  if (c.kind === "auth_expired") {
-    return "Session expired. Re-pair this device from Settings.";
-  }
-  if (c.kind === "provider_timeout") {
-    return "Provider timed out. Retry with a smaller image or shorter notes, or increase design timeout on the host.";
-  }
-  if (c.kind === "provider") {
-    return "Upstream provider failed. Check API base URL/key on the host and retry once.";
-  }
-  if (c.kind === "validation" || c.kind === "invalid_candidate") {
-    return "Adjust input: supported image MIME, size limits, and coffee/tea beverage only.";
-  }
-  if (c.kind === "daemon_unavailable" || c.kind === "protocol_incompatible") {
-    return c.action;
-  }
-  return c.action;
-}

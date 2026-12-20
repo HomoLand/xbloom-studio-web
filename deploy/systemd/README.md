@@ -30,6 +30,7 @@ EnvironmentFile. Configure at least:
 
 ```ini
 XBLOOM_STATE_DIR=/var/lib/xbloom-studio
+XBLOOM_KNOWLEDGE_DIR=/opt/xbloom-studio/current/knowledge
 XBLOOM_ASSETS_DIR=/opt/xbloom-studio/current/knowledge/assets
 XBLOOM_FRONTEND_DIR=/opt/xbloom-studio/current/frontend/dist
 XBLOOM_WEB_MODE=lan
@@ -65,36 +66,14 @@ API auth; rejection of direct untrusted peers; Web restart preserving bridge PID
 and a fresh unauthenticated browser reaching the pairing screen. Physical starts
 remain a separate readiness-confirmed operation.
 
-## AI design without a Windows proxy
+## Remote MCP
 
-Create root-owned mode-0600 `/etc/xbloom-studio/design.env` with the existing
-provider settings. For the verified official DeepSeek deployment:
+The web service no longer calls an AI provider. Retire any legacy `design.conf`
+drop-in and provider credentials. Set `XBLOOM_KNOWLEDGE_DIR` in the main
+EnvironmentFile to publish verified knowledge resources. Check `/api/mcp/info`
+using normal browser authentication.
 
-```ini
-XBLOOM_LLM_PROVIDER=openai-compatible
-XBLOOM_LLM_BASE_URL=https://api.deepseek.com
-XBLOOM_LLM_MODEL=deepseek-flash
-XBLOOM_LLM_REASONING_EFFORT=max
-XBLOOM_LLM_API_KEY=<private DeepSeek key>
-XBLOOM_DESIGN_WEB_SEARCH=1
-XBLOOM_DESIGN_MODE=vision
-XBLOOM_KNOWLEDGE_DIR=/opt/xbloom-studio/current/knowledge
-XBLOOM_DESIGN_PROVIDER_TIMEOUT_S=140
-XBLOOM_DESIGN_TIMEOUT_S=300
-```
-
-Install `xbloom-web-ai.conf` as
-`/etc/systemd/system/xbloom-web.service.d/design.conf`, reload systemd and
-restart only `xbloom-web`. The bridge needs no provider credentials or restart.
-The adapter calls the official Search API before generation and reuses those
-sources during repair. Search and model usage charge the official account balance.
-DeepSeek requests explicitly enable thinking and send `reasoning_effort=max`;
-temperature is omitted because DeepSeek ignores it in thinking mode. The longer
-timeouts leave room for Max reasoning and the existing single repair attempt.
-
-Verify authenticated text and image design through the public HTTPS origin,
-including strict validation, image provenance and unchanged catalog/history.
-Revoke temporary acceptance sessions and confirm that the bridge process stays
-unchanged. See the official [Search API](https://api-docs.deepseek.com/guides/search/).
-DeepSeek's [thinking parameters](https://api-docs.deepseek.com/guides/thinking_mode/)
-define `max` as the maximum effort, distinct from the default `high`.
+Forward `Authorization` unchanged for `/api/mcp` and `/api/mcp/` and keep the
+trusted proxy's HTTPS and host headers intact. LAN always requires an agent
+Bearer token, even with browser pairing disabled. Prefer `library` scope; only
+issue `control` to clients authorized to operate the machine.

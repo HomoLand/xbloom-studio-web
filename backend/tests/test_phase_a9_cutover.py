@@ -317,8 +317,6 @@ def test_frontend_explicit_workflow_and_cancel_no_generic_call():
     assert "device_busy_external" in errors_src
     assert "recovery_required" in errors_src
     assert "auth_expired" in errors_src or "isAuthExpiredError" in errors_src
-    # Provider timeout only when explicit or Design context (not every timeout).
-    assert "isProviderTimeoutError" in errors_src
 
     # Auth 401 -> refresh pairing gate (no request loop).
     assert "setAuthExpiredHandler" in api_src
@@ -398,7 +396,6 @@ def test_frontend_monitor_logic_exports_race_and_summary_helpers():
     ):
         assert name in monitor_src, name
 
-    assert "export function isProviderTimeoutError" in errors_src
     # Prefer server details.workflow_id over known stale id.
     assert "detailsWorkflowId" in errors_src or "details.workflow_id" in errors_src
 
@@ -408,7 +405,6 @@ def test_frontend_monitor_logic_exports_race_and_summary_helpers():
     assert "persistent gap on zero-resync" in test_monitor
     assert "builds summary from latest same-workflow terminal event" in test_monitor
     assert "terminal event proves durable terminal" in test_monitor
-    assert "Design timeout as provider_timeout" in test_errors
     assert "hardware control timeout" in test_errors
     assert "prefers server details.workflow_id" in test_errors
 

@@ -26,8 +26,7 @@ Prerequisites:
     # Local core development (editable; no release wheel):
     pip install -r requirements-dev.txt
     set XBLOOM_ASSETS_DIR to the knowledge bundle's assets directory for templates
-    set XBLOOM_KNOWLEDGE_DIR to a validated knowledge bundle for POST /api/design
-    set XBLOOM_LLM_BASE_URL (required) and optional XBLOOM_LLM_* / XBLOOM_DESIGN_* vars
+    optionally set XBLOOM_KNOWLEDGE_DIR to a validated MCP knowledge bundle
 """
 
 from __future__ import annotations
@@ -35,21 +34,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
 
-import bridge_client
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from mcp.server.fastmcp.server import StreamableHTTPASGIApp
+from starlette.types import Receive, Scope, Send
+from xbloom_ble.bridge import ensure_bridge_daemon
 
-from design.body_limit import DesignRequestBodyLimitMiddleware
-from design.routes import (
-    close_design_service,
-    initialize_design_at_startup,
-    router as design_router,
-)
+import bridge_client
+from mcp_remote import build_remote_mcp_server
+from mcp_remote import router as mcp_router
 from routes import account, beans, catalog, device, history, recipes
 from web_security import (
     CORS_ALLOW_HEADERS,
@@ -61,8 +59,6 @@ from web_security import (
     install_security_exception_handlers,
     load_web_security_config,
 )
-from xbloom_ble.bridge import ensure_bridge_daemon
-
 
 logger = logging.getLogger(__name__)
 
@@ -137,35 +133,26 @@ async def _ensure_bridge_daemon() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """App lifespan: ensure bridge on startup; optional design validation; close design on shutdown.
-
-    When any design env is configured (LLM base URL, knowledge dir/dev root,
-    provider, or design mode), validate config/provider/knowledge during startup
-    so unsupported capabilities fail before the app accepts traffic rather than
-    on the first design call. No network LLM request and no BLE connect during
-    that validation. With no design env, design remains lazy (control-only
-    startup still works).
-
-    Never stops the independent bridge daemon on shutdown/reload so an
-    in-progress brew is not killed by a backend restart.
-    """
-
+    """Ensure the independent bridge on startup; never interrupt a brew on exit."""
     await _ensure_bridge_daemon()
-    # Eager design init only when design env is present; raises on misconfig during startup.
-    initialize_design_at_startup()
-    try:
-        yield
-    finally:
-        # Close design httpx client only if design was initialized.
-        # Does not construct a service merely to shut it down.
-        await close_design_service()
+    yield
+
+
+class _MCPDispatch:
+    """A direct ASGI endpoint, not a Mount (which redirects the bare path)."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        endpoint = scope["app"].state.mcp_asgi_app
+        if endpoint is None:
+            raise HTTPException(503, "MCP unavailable")
+        await endpoint(scope, receive, send)
 
 
 def create_app(
     *,
     web_config: WebSecurityConfig | None = None,
     auth_store: AuthStore | None = None,
-    lifespan_handler=lifespan,
+    lifespan_handler=None,
 ) -> FastAPI:
     """Application factory (preferred for tests; ``main.app`` remains the default).
 
@@ -176,13 +163,31 @@ def create_app(
     # Default store re-resolves XBLOOM_STATE_DIR on use (no import-time path pin).
     store = auth_store if auth_store is not None else AuthStore()
 
+    inner = lifespan_handler or lifespan
+
+    @asynccontextmanager
+    async def combined_lifespan(app: FastAPI):
+        # The SDK session manager is single-use, even in stateless mode.
+        mcp_server = await asyncio.to_thread(build_remote_mcp_server)
+        mcp_server.streamable_http_app()
+        app.state.mcp_asgi_app = StreamableHTTPASGIApp(mcp_server.session_manager)
+        app.state.mcp_info = mcp_server.info
+        try:
+            async with mcp_server.session_manager.run(), inner(app) as state:
+                yield state
+        finally:
+            app.state.mcp_asgi_app = None
+            app.state.mcp_info = None
+
     application = FastAPI(
         title="xBloom Studio Web",
         description="Local web control surface for the xBloom Studio Skill.",
         version="0.1.0",
-        lifespan=lifespan_handler,
+        lifespan=combined_lifespan,
     )
 
+    application.state.mcp_asgi_app = None
+    application.state.mcp_info = None
     application.state.web_security_config = config
     application.state.auth_store = store
 
@@ -190,7 +195,6 @@ def create_app(
 
     # Middleware order: last added runs first on the request. Keep the network
     # boundary outermost so even CORS preflight cannot bypass peer validation.
-    application.add_middleware(DesignRequestBodyLimitMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=config.cors_origins,
@@ -215,7 +219,9 @@ def create_app(
     application.include_router(beans.router)
     application.include_router(catalog.router)
     application.include_router(history.router)
-    application.include_router(design_router)
+    application.include_router(mcp_router)
+    for path in ("/api/mcp", "/api/mcp/"):
+        application.add_route(path, _MCPDispatch(), methods=["POST", "GET", "DELETE"])
 
     # Serve the built frontend (SPA) from the same process.
     frontend_env = os.environ.get("XBLOOM_FRONTEND_DIR", "").strip()

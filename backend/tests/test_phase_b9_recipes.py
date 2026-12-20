@@ -1,4 +1,4 @@
-"""Phase B9 typed SQLite recipe CRUD and design-save tests.
+"""Phase B9 typed SQLite recipe CRUD tests.
 
 No BLE, no bridge network. Uses a temp XBLOOM_STATE_DIR and optional
 XBLOOM_ASSETS_DIR. Run from backend/:
@@ -9,7 +9,6 @@ XBLOOM_ASSETS_DIR. Run from backend/:
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import threading
 from pathlib import Path
@@ -19,7 +18,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from xbloom_storage import content_sha256, open_store
+from xbloom_storage import open_store
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = BACKEND_DIR.parent
@@ -89,43 +88,6 @@ def _coffee(**overrides: Any) -> dict[str, Any]:
     return data
 
 
-def _design_style_hash(candidate: dict[str, Any]) -> str:
-    payload = json.dumps(
-        candidate, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _b7_provenance(
-    candidate: dict[str, Any],
-    *,
-    used_image: bool = True,
-    used_ocr: bool = False,
-    repaired: bool = False,
-    knowledge_source: str = "bundle",
-    extra: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Actual B7 design provenance shape (bundle/dev_root + used_image)."""
-
-    prov: dict[str, Any] = {
-        "provider": "openai-compatible",
-        "model": "grok-4.5-test",
-        "knowledge_version": "1.2.0-test",
-        "knowledge_content_hash": "a" * 64,
-        "knowledge_source": knowledge_source,
-        "prompt_template_version": "design-prompt-v1",
-        "schema_version": "recipe-design-output-v1",
-        "candidate_hash": _design_style_hash(candidate),
-        "design_mode": "vision",
-        "repaired": repaired,
-        "used_image": used_image,
-        "used_ocr": used_ocr,
-    }
-    if extra:
-        prov.update(extra)
-    return prov
-
-
 def _assert_error_category(resp: Any, category: str) -> None:
     detail = resp.json()["detail"]
     assert isinstance(detail, dict), detail
@@ -148,7 +110,7 @@ def _isolated_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
 def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     """FastAPI TestClient with bridge ensure mocked (no real daemon).
 
-    Builds a fresh app via create_app so host LAN/design env cannot leak through
+    Builds a fresh app via create_app so host LAN/knowledge env cannot leak through
     the import-time main.app snapshot.
     """
 
@@ -178,7 +140,6 @@ def test_main_registers_every_recipe_route(client: TestClient) -> None:
     expected = {
         "/api/recipes/templates",
         "/api/recipes/validate",
-        "/api/recipes/from-design",
         "/api/recipes",
         "/api/recipes/",
         "/api/recipes/{recipe_id}",
@@ -416,173 +377,8 @@ def test_stale_concurrent_edits_one_success_one_409(
 
 
 # ---------------------------------------------------------------------------
-# Design save
+# Public contract
 # ---------------------------------------------------------------------------
-
-
-def test_from_design_with_b7_provenance_used_image(client: TestClient) -> None:
-    candidate = _coffee(name="Design Ethiopia")
-    provenance = _b7_provenance(candidate, used_image=True, used_ocr=False)
-
-    resp = client.post(
-        "/api/recipes/from-design",
-        json={
-            "recipe_candidate": candidate,
-            "design_rationale": "Balanced hot baseline for washed light roast.",
-            "evidence": [
-                {
-                    "source": "user_text",
-                    "claim": "User asked for Ethiopia washed",
-                    "value": "ethiopia",
-                },
-                {
-                    "source": "bag_label",
-                    "claim": "Label mentions washed process",
-                },
-            ],
-            "provenance": provenance,
-            "tags": ["design", "ethiopia"],
-        },
-    )
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    recipe = body["recipe"]
-    rev = body["revision"]
-    assert recipe["source"] == "web-design"
-    assert recipe["metadata"]["tags"] == ["design", "ethiopia"]
-    prov = rev["provenance"]
-    assert prov["creation_source"] == "web-design"
-    assert prov["provider"] == "openai-compatible"
-    assert prov["model"] == "grok-4.5-test"
-    assert prov["knowledge_version"] == "1.2.0-test"
-    assert prov["knowledge_content_hash"]
-    assert prov["knowledge_source"] == "bundle"
-    assert prov["prompt_template_version"]
-    assert prov["schema_version"]
-    assert prov["candidate_hash"] == provenance["candidate_hash"]
-    assert prov["used_image"] is True
-    assert prov["used_ocr"] is False
-    assert prov["design_mode"] == "vision"
-    assert prov["repaired"] is False
-    assert prov["design_rationale"].startswith("Balanced hot")
-    assert isinstance(prov["evidence"], list) and len(prov["evidence"]) == 2
-    assert prov["saved_candidate_hash"]
-    assert prov["candidate_modified"] is False
-    # No image material / secrets.
-    dumped = json.dumps(body)
-    assert "image_base64" not in dumped
-    assert "api_key" not in dumped
-    assert "raw_image" not in dumped
-
-
-def test_from_design_edited_candidate_hash_provenance(client: TestClient) -> None:
-    original = _coffee(name="Original Design")
-    original_hash = _design_style_hash(original)
-    # User edits after design: change note/name while keeping provider candidate_hash.
-    # Keep dose/water/pours consistent so design validation still accepts the candidate.
-    edited = _coffee(name="Original Design (edited)", note="user tweaked note")
-    assert _design_style_hash(edited) != original_hash
-
-    provenance = _b7_provenance(original, used_image=True)
-    assert provenance["candidate_hash"] == original_hash
-
-    resp = client.post(
-        "/api/recipes/from-design",
-        json={
-            "recipe_candidate": edited,
-            "design_rationale": "User adjusted note after generation.",
-            "evidence": [
-                {
-                    "source": "user_text",
-                    "claim": "User edited the generated candidate",
-                }
-            ],
-            "provenance": provenance,
-        },
-    )
-    assert resp.status_code == 200, resp.text
-    prov = resp.json()["revision"]["provenance"]
-    # Provider hash preserved; edits are explicit.
-    assert prov["candidate_hash"] == original_hash
-    assert prov["candidate_modified"] is True
-    assert prov["saved_candidate_hash"]
-    # saved_candidate_hash matches content_sha256 of stored content
-    stored = resp.json()["revision"]["content"]
-    assert prov["saved_candidate_hash"] == content_sha256(stored)
-    assert prov["saved_candidate_hash"] != original_hash
-
-
-def test_from_design_rejects_invalid_design_document(client: TestClient) -> None:
-    """Strict B5/B6 design contract: schema / additional props / field errors."""
-
-    candidate = _coffee()
-    # Extra property on candidate is stripped by allowlist, but missing
-    # design_rationale / bad evidence source is schema-rejected.
-    missing_rationale = client.post(
-        "/api/recipes/from-design",
-        json={
-            "recipe_candidate": candidate,
-            "design_rationale": "",
-            "evidence": [{"source": "user_text", "claim": "x"}],
-            "provenance": _b7_provenance(candidate),
-        },
-    )
-    assert missing_rationale.status_code == 422
-
-    bad_evidence = client.post(
-        "/api/recipes/from-design",
-        json={
-            "recipe_candidate": candidate,
-            "design_rationale": "ok rationale",
-            "evidence": [{"source": "not-a-real-source", "claim": "x"}],
-            "provenance": _b7_provenance(candidate),
-        },
-    )
-    # evidence source enum is schema-level; may be 400 (design validation) after model.
-    assert bad_evidence.status_code in {400, 422}, bad_evidence.text
-
-    # Core-invalid pours: design validation returns field errors as 400.
-    broken = _coffee()
-    broken["pours"] = [{"label": "only-one", "ml": 10}]  # too few / incomplete
-    core_bad = client.post(
-        "/api/recipes/from-design",
-        json={
-            "recipe_candidate": broken,
-            "design_rationale": "would not pass core",
-            "evidence": [{"source": "user_text", "claim": "broken pours"}],
-            "provenance": _b7_provenance(broken),
-        },
-    )
-    assert core_bad.status_code == 400, core_bad.text
-    _assert_error_category(core_bad, "validation")
-
-    # knowledge_source must be bundle|dev_root.
-    bad_source = client.post(
-        "/api/recipes/from-design",
-        json={
-            "recipe_candidate": candidate,
-            "design_rationale": "ok",
-            "evidence": [{"source": "user_text", "claim": "x"}],
-            "provenance": _b7_provenance(
-                candidate, extra={"knowledge_source": "XBLOOM_KNOWLEDGE_DIR"}
-            ),
-        },
-    )
-    assert bad_source.status_code == 422
-
-    # candidate_hash must be SHA-256 hex.
-    bad_hash = client.post(
-        "/api/recipes/from-design",
-        json={
-            "recipe_candidate": candidate,
-            "design_rationale": "ok",
-            "evidence": [{"source": "user_text", "claim": "x"}],
-            "provenance": _b7_provenance(
-                candidate, extra={"candidate_hash": "not-a-sha256"}
-            ),
-        },
-    )
-    assert bad_hash.status_code == 422
 
 
 def test_forbidden_provenance_rejected_no_db_write(
@@ -620,23 +416,7 @@ def test_forbidden_provenance_rejected_no_db_write(
         },
     )
     assert bad3.status_code == 422
-    # 422 may echo request input; the guarantee is no storage write (checked below).
-
-    # Forbidden extra fields on design provenance body (extra=forbid).
-    candidate = _coffee()
-    forbidden_design = client.post(
-        "/api/recipes/from-design",
-        json={
-            "recipe_candidate": candidate,
-            "design_rationale": "ok",
-            "evidence": [{"source": "user_text", "claim": "x"}],
-            "provenance": {
-                **_b7_provenance(candidate),
-                "image_base64": "AAAA",
-            },
-        },
-    )
-    assert forbidden_design.status_code == 422  # pydantic extra forbid / unsafe key
+    assert "C:/Users/secret" not in bad3.text
 
     after = client.get("/api/recipes").json()["count"]
     assert after == before
@@ -652,7 +432,7 @@ def test_forbidden_provenance_rejected_no_db_write(
 def test_path_strings_in_allowed_fields_are_422_never_written(
     client: TestClient, _isolated_state_dir: Path
 ) -> None:
-    """Allowed note/tag/name/rationale/evidence strings must not carry local paths."""
+    """Allowed note/tag/name strings must not carry local paths."""
 
     before = client.get("/api/recipes").json()["count"]
     win_path = "C:/Users/secret/recipe-notes.txt"
@@ -685,35 +465,6 @@ def test_path_strings_in_allowed_fields_are_422_never_written(
             {
                 "url": "/api/recipes/validate",
                 "json": {"content": _coffee(note=posix_path)},
-            },
-        ),
-        (
-            "from-design rationale",
-            {
-                "url": "/api/recipes/from-design",
-                "json": {
-                    "recipe_candidate": _coffee(),
-                    "design_rationale": f"Based on {win_path}",
-                    "evidence": [{"source": "user_text", "claim": "x"}],
-                    "provenance": _b7_provenance(_coffee()),
-                },
-            },
-        ),
-        (
-            "from-design evidence",
-            {
-                "url": "/api/recipes/from-design",
-                "json": {
-                    "recipe_candidate": _coffee(),
-                    "design_rationale": "ok rationale",
-                    "evidence": [
-                        {
-                            "source": "user_text",
-                            "claim": f"Label path {posix_path}",
-                        }
-                    ],
-                    "provenance": _b7_provenance(_coffee()),
-                },
             },
         ),
         (
@@ -870,7 +621,7 @@ def test_validate_content_ok_and_reject_path(client: TestClient) -> None:
     assert bad.status_code == 200
     bad_body = bad.json()
     assert bad_body["valid"] is False
-    assert bad_body["error"]["category"] == "validation"
+    assert isinstance(bad_body["error"], str) and bad_body["error"]
     assert "C:" not in bad.text
 
 

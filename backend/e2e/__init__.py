@@ -2,7 +2,7 @@
 
 Import and run only from Playwright harnesses or explicit ``python -m e2e``
 invocations. This package is **never** imported by production ``main:app`` /
-``python -m serve``. Fake design provider, fake typed bridge, and control
+``python -m serve``. Fake typed bridge and control
 ledger routes exist only when this package builds the ASGI app.
 """
 

@@ -16,9 +16,9 @@ import {
   Dices,
   Pause,
   Play,
+  Plug,
   Radio,
   RefreshCw,
-  Sparkles,
   Square,
   X,
   XCircle,
@@ -2566,15 +2566,15 @@ export default function Dashboard() {
           </p>
         </Link>
         <Link
-          to="/design"
+          to="/agent"
           className="rounded-2xl border border-line bg-surface p-4 shadow-[var(--shadow-card)] transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
         >
           <div className="flex items-center gap-2 text-sm font-medium text-ink">
-            <Sparkles className="h-4 w-4 text-brand" aria-hidden />
-            {t("dashboard.design")}
+            <Plug className="h-4 w-4 text-brand" aria-hidden />
+            {t("dashboard.agent")}
           </div>
           <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-            {t("dashboard.designHint")}
+            {t("dashboard.agentHint")}
           </p>
         </Link>
       </div>

@@ -1,4 +1,4 @@
-"""Typed SQLite recipe CRUD and design-result save routes (Phase B9).
+"""Typed SQLite recipe CRUD routes (Phase B9).
 
 SQLite via ``xbloom_storage.StateStore`` is authoritative. Each handler opens
 and closes its own store on the same worker thread (no module-global connection
@@ -11,32 +11,28 @@ exposure.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
-import re
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Literal
 
 import yaml
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from xbloom_storage import (
+    StorageConflictError,
+    StorageError,
+    canonicalize_recipe_content,
+    open_store,
+)
 
-from design.validation import validate_design_document
 from public_contract import (
     SafeValidationRoute,
     redact_paths,
     reject_browser_unsafe_payload,
 )
-from xbloom_storage import (
-    StorageConflictError,
-    StorageError,
-    canonicalize_recipe_content,
-    content_sha256,
-    open_store,
-)
-
+from recipe_validation import _content_summary, validate_recipe_content
 
 router = APIRouter(
     prefix="/api/recipes",
@@ -45,11 +41,7 @@ router = APIRouter(
 )
 
 _SOURCE_WEB = "web"
-_SOURCE_WEB_DESIGN = "web-design"
 _CREATION_WEB = "web"
-_CREATION_WEB_DESIGN = "web-design"
-
-_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 # ---------------------------------------------------------------------------
@@ -86,14 +78,22 @@ class StrictRequestModel(BaseModel):
         return data
 
 
-class ValidateBody(StrictRequestModel):
-    """Validate in-memory recipe content only (no path)."""
+class ValidateBody(BaseModel):
+    """Legacy mappings keep their 422 guard; pasted text is checked after parsing."""
 
-    content: dict[str, Any]
+    model_config = ConfigDict(extra="forbid")
+    content: dict[str, Any] | str
+
+    @model_validator(mode="after")
+    def _check_mapping(self) -> ValidateBody:
+        if isinstance(self.content, dict):
+            reject_browser_unsafe_payload(self.content)
+        return self
 
 
 class CreateRecipeBody(StrictRequestModel):
     content: dict[str, Any]
+    bean_id: str | None = None
     name: str | None = None
     tags: list[str] | None = None
     provenance: dict[str, Any] | None = None
@@ -132,51 +132,6 @@ class CloudSyncMetaBody(StrictRequestModel):
             if self.share_link and not self.share_link.startswith(("https://", "http://")):
                 raise ValueError("share_link must be an http(s) URL")
         return self
-
-
-class DesignProvenanceBody(StrictRequestModel):
-    """Typed B7 design provenance. No image bytes, paths, secrets, or reasoning.
-
-    Matches design service public provenance: ``knowledge_source`` is
-    ``bundle`` or ``dev_root``, ``used_image`` is a boolean fact, and
-    ``candidate_hash`` is a SHA-256 hex digest.
-    """
-
-    provider: str = Field(min_length=1, max_length=120)
-    model: str = Field(min_length=1, max_length=120)
-    knowledge_version: str = Field(min_length=1, max_length=80)
-    knowledge_content_hash: str = Field(min_length=1, max_length=128)
-    prompt_template_version: str = Field(min_length=1, max_length=80)
-    schema_version: str = Field(min_length=1, max_length=80)
-    candidate_hash: str = Field(min_length=64, max_length=64)
-    knowledge_source: Literal["bundle", "dev_root"]
-    design_mode: str | None = Field(default=None, min_length=1, max_length=40)
-    repaired: bool | None = None
-    used_image: bool
-    used_ocr: bool | None = None
-
-    @model_validator(mode="after")
-    def _candidate_hash_sha256_hex(self) -> DesignProvenanceBody:
-        if not _SHA256_HEX_RE.fullmatch(self.candidate_hash):
-            raise ValueError("candidate_hash must be a SHA-256 hex string")
-        return self
-
-
-class DesignEvidenceItem(StrictRequestModel):
-    source: str = Field(min_length=1, max_length=40)
-    claim: str = Field(min_length=1, max_length=400)
-    value: str | None = Field(default=None, max_length=200)
-
-
-class FromDesignBody(StrictRequestModel):
-    """Save a design-service result as a new recipe + revision."""
-
-    recipe_candidate: dict[str, Any]
-    design_rationale: str = Field(min_length=1, max_length=2000)
-    evidence: list[DesignEvidenceItem]
-    provenance: DesignProvenanceBody
-    name: str | None = Field(default=None, min_length=1, max_length=120)
-    tags: list[str] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -223,41 +178,6 @@ def _metadata_from_tags(
     return merged
 
 
-def _design_style_hash(candidate: dict[str, Any]) -> str:
-    payload = json.dumps(
-        candidate,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _content_summary(canonical: dict[str, Any], storage_kind: str) -> dict[str, Any]:
-    """Compact summary fields for templates / list helpers (no paths)."""
-
-    pours = canonical.get("pours")
-    pour_count = len(pours) if isinstance(pours, list) else 0
-    domain_kind = str(canonical.get("kind") or storage_kind)
-    summary: dict[str, Any] = {
-        "name": canonical.get("name"),
-        "kind": domain_kind,
-        "pours": pour_count,
-    }
-    if storage_kind == "tea" or domain_kind == "tea":
-        summary["leaf_g"] = canonical.get("leaf_g")
-        summary["output_ml_per_steep"] = canonical.get("output_ml_per_steep")
-    else:
-        summary["dose_g"] = canonical.get("dose_g")
-        summary["grind"] = canonical.get("grind")
-        summary["water_ml"] = canonical.get("water_ml")
-        if canonical.get("hot_water_ml") is not None:
-            summary["hot_water_ml"] = canonical.get("hot_water_ml")
-        if canonical.get("ice_g") is not None:
-            summary["ice_g"] = canonical.get("ice_g")
-    return summary
-
-
 def _assets_dir() -> Path | None:
     configured = os.environ.get("XBLOOM_ASSETS_DIR", "").strip()
     if configured:
@@ -284,6 +204,8 @@ def list_templates() -> dict[str, Any]:
         return {"templates": templates}
 
     for path in sorted(assets.glob("*.yaml")):
+        if path.is_symlink() or not path.is_file():
+            continue
         try:
             raw = path.read_text(encoding="utf-8")
             data = yaml.safe_load(raw)
@@ -316,116 +238,9 @@ def list_templates() -> dict[str, Any]:
 
 @router.post("/validate")
 def validate_recipe(body: ValidateBody) -> dict[str, Any]:
-    """Core-validate recipe content object. Path-based bodies are rejected."""
+    """Validate a recipe mapping or pasted YAML/JSON; never read a path."""
 
-    try:
-        canonical, storage_kind = canonicalize_recipe_content(body.content)
-    except StorageError as exc:
-        return {
-            "valid": False,
-            "error": {
-                "category": "validation",
-                "message": redact_paths(str(exc)),
-                "type": type(exc).__name__,
-            },
-        }
-    domain_kind = str(canonical.get("kind") or storage_kind)
-    return {
-        "valid": True,
-        "kind": domain_kind,
-        "storage_kind": storage_kind,
-        "content": canonical,
-    }
-
-
-@router.post("/from-design")
-def create_from_design(body: FromDesignBody) -> dict[str, Any]:
-    """Atomically create a recipe from a design-service result.
-
-    Rebuilds the B5/B6 design document, runs ``validate_design_document``, and
-    persists only the validated canonical candidate / rationale / evidence.
-    Preserves provider ``candidate_hash``, records ``saved_candidate_hash`` and
-    ``candidate_modified``. Source and creation_source are ``web-design``.
-    Original image bytes and local paths are impossible (forbidden by model +
-    browser-unsafe guard + core sanitizer).
-    """
-
-    evidence_payload = [item.model_dump(exclude_none=True) for item in body.evidence]
-    design_document = {
-        "recipe_candidate": body.recipe_candidate,
-        "design_rationale": body.design_rationale,
-        "evidence": evidence_payload,
-    }
-    validation = validate_design_document(
-        json.dumps(
-            design_document,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-        design_document,
-    )
-    if not validation.valid:
-        msg = "; ".join(validation.error_messages()) or "design document invalid"
-        _raise_http(400, "validation", msg)
-
-    validated_candidate = validation.recipe_candidate
-    if not isinstance(validated_candidate, dict):
-        _raise_http(400, "validation", "design document produced no recipe candidate")
-
-    # Build safe provenance: required B7 fields + optional flags + design text.
-    prov: dict[str, Any] = {
-        "provider": body.provenance.provider,
-        "model": body.provenance.model,
-        "knowledge_version": body.provenance.knowledge_version,
-        "knowledge_content_hash": body.provenance.knowledge_content_hash,
-        "knowledge_source": body.provenance.knowledge_source,
-        "prompt_template_version": body.provenance.prompt_template_version,
-        "schema_version": body.provenance.schema_version,
-        # Preserve provider hash even when the user edited the candidate.
-        "candidate_hash": body.provenance.candidate_hash,
-        "used_image": body.provenance.used_image,
-    }
-    if body.provenance.design_mode is not None:
-        prov["design_mode"] = body.provenance.design_mode
-    if body.provenance.repaired is not None:
-        prov["repaired"] = body.provenance.repaired
-    if body.provenance.used_ocr is not None:
-        prov["used_ocr"] = body.provenance.used_ocr
-
-    prov["design_rationale"] = validation.design_rationale
-    prov["evidence"] = list(validation.evidence)
-
-    validated_design_hash = validation.candidate_hash or _design_style_hash(
-        validated_candidate
-    )
-    try:
-        canonical, _storage_kind = canonicalize_recipe_content(validated_candidate)
-    except StorageError as exc:
-        _map_storage_error(exc)
-        raise  # pragma: no cover - _map_storage_error always raises
-
-    saved_hash = content_sha256(canonical)
-    candidate_modified = validated_design_hash != body.provenance.candidate_hash
-    prov["saved_candidate_hash"] = saved_hash
-    prov["candidate_modified"] = candidate_modified
-
-    metadata = _metadata_from_tags(body.tags)
-    try:
-        with state_store() as store:
-            result = store.create_recipe_with_revision(
-                validated_candidate,
-                name=body.name,
-                source=_SOURCE_WEB_DESIGN,
-                provenance=prov,
-                metadata=metadata,
-                creation_source=_CREATION_WEB_DESIGN,
-            )
-    except StorageError as exc:
-        _map_storage_error(exc)
-        raise  # pragma: no cover
-
-    return result
+    return validate_recipe_content(body.content)
 
 
 @router.get("")
@@ -459,9 +274,13 @@ def list_recipes(
 def create_recipe(body: CreateRecipeBody) -> dict[str, Any]:
     """Atomically create a recipe plus its first immutable revision."""
 
-    metadata = _metadata_from_tags(body.tags)
+    metadata = _metadata_from_tags(body.tags) or {}
     try:
-        with state_store() as store:
+        with state_store() as store, store.transaction():
+            if body.bean_id:
+                if store.get_bean(body.bean_id) is None:
+                    _raise_http(404, "not_found", f"unknown bean_id {body.bean_id!r}")
+                metadata["bean_id"] = body.bean_id
             result = store.create_recipe_with_revision(
                 body.content,
                 name=body.name,

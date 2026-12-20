@@ -299,7 +299,7 @@ RUN chmod 0755 /opt/xbloom-studio/bin/xbloom-oci-supervisor \
     && chmod -R u+rwX,go+rX,go-w /opt/xbloom-studio/current /opt/xbloom-studio/venv \
     && /opt/xbloom-studio/venv/bin/python -c "\
 import sys; sys.path.insert(0, '/opt/xbloom-studio/current/backend'); \
-import serve, main, bridge_client, xbloom_ble.bridge, xbloom_storage, xbloom_knowledge, bleak, yaml, fastapi, uvicorn, mcp, starlette, httpx, PIL, jsonschema; \
+import serve, main, bridge_client, xbloom_ble.bridge, xbloom_storage, xbloom_knowledge, bleak, yaml, fastapi, uvicorn, mcp, starlette, httpx; \
 print('runtime imports OK')"
 EOF
 

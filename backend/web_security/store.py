@@ -13,10 +13,12 @@ import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Callable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from xbloom_paths import state_dir as resolve_state_dir
 
@@ -24,6 +26,16 @@ Clock = Callable[[], float]
 
 AUTH_DB_NAME = "web_auth.sqlite3"
 TOKEN_BYTES = 32
+AGENT_TOKEN_SCOPES = frozenset({"library", "control"})
+
+
+def _agent_record(row: sqlite3.Row) -> dict[str, Any]:
+    # Explicit allowlist: neither credential hashes nor session IDs are public.
+    record = {key: row[key] for key in ("token_id", "label", "scope")}
+    for key in ("created_at", "expires_at", "last_used_at", "revoked_at"):
+        ts = row[key]
+        record[key] = datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts is not None else None
+    return record
 
 
 def _hash_secret(secret: str) -> str:
@@ -191,6 +203,19 @@ class AuthStore:
                 CREATE INDEX IF NOT EXISTS idx_sessions_expires
                     ON sessions(expires_at);
 
+                CREATE TABLE IF NOT EXISTS agent_tokens (
+                    token_id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    label TEXT NOT NULL,
+                    scope TEXT NOT NULL CHECK(scope IN ('library', 'control')),
+                    created_at REAL NOT NULL,
+                    expires_at REAL,
+                    last_used_at REAL,
+                    revoked_at REAL,
+                    created_by_session_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_tokens_hash ON agent_tokens(token_hash);
+
                 CREATE TABLE IF NOT EXISTS pairing_rate_limits (
                     client_ip TEXT PRIMARY KEY,
                     window_start REAL NOT NULL,
@@ -201,6 +226,62 @@ class AuthStore:
         finally:
             conn.close()
         self._initialized_paths.add(key)
+
+    # ------------------------------------------------------------------
+    # Remote MCP credentials
+    # ------------------------------------------------------------------
+
+    def create_agent_token(
+        self, label: str, scope: str = "library", expires_in_days: int | None = None,
+        created_by_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        label = label.strip()
+        if not 1 <= len(label) <= 80 or scope not in AGENT_TOKEN_SCOPES:
+            raise ValueError("invalid agent label or scope")
+        if expires_in_days is not None and (
+            type(expires_in_days) is not int or not 1 <= expires_in_days <= 3650
+        ):
+            raise ValueError("invalid agent expiry")
+        token_id, token = new_id("agt"), "xbt_" + new_secret()
+        now = self.now()
+        expires = now + 86400 * expires_in_days if expires_in_days is not None else None
+        with self._tx() as conn:
+            row = conn.execute(
+                """INSERT INTO agent_tokens (token_id, token_hash, label, scope,
+                       created_at, expires_at, created_by_session_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+                (token_id, _hash_secret(token), label, scope, now, expires, created_by_session_id),
+            ).fetchone()
+        return {"token": token, "record": _agent_record(row)}
+
+    def list_agent_tokens(self) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM agent_tokens ORDER BY created_at DESC, rowid DESC")
+            return [_agent_record(row) for row in rows]
+
+    def authenticate_agent_token(self, raw_token: str) -> dict[str, Any] | None:
+        if not raw_token.startswith("xbt_"):
+            return None
+        with self._tx() as conn:
+            now = self.now()
+            row = conn.execute(
+                """UPDATE agent_tokens SET last_used_at = ?
+                   WHERE token_hash = ? AND revoked_at IS NULL
+                     AND (expires_at IS NULL OR expires_at > ?) RETURNING *""",
+                (now, _hash_secret(raw_token), now),
+            ).fetchone()
+        return _agent_record(row) if row is not None else None
+
+    def revoke_agent_token(self, token_id: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                """UPDATE agent_tokens SET revoked_at = COALESCE(revoked_at, ?)
+                   WHERE token_id = ? RETURNING *""",
+                (self.now(), token_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"revoked": True, "token_id": token_id, "revoked_at": _agent_record(row)["revoked_at"]}
 
     # ------------------------------------------------------------------
     # Pairing

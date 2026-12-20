@@ -5,16 +5,20 @@ Enforcement boundary:
 - LAN mode: direct peer must be loopback/testclient (bootstrap) or a trusted proxy;
   trust X-Forwarded-* only from trusted proxies; require https + exact public host
 - Origin must match allowed list when present
-- LAN protected /api routes require a valid session cookie
-- State-changing authenticated requests require session-bound CSRF
+- Browser sessions and agent credentials never substitute for one another
+- Token management requires session-bound CSRF even for reads on paired LAN
+- LAN MCP requests require a scoped Bearer token regardless of pairing mode
 """
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
+import re
 import secrets
-from typing import Callable
+from collections.abc import Callable
+from contextvars import ContextVar
 from urllib.parse import urlparse
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -37,9 +41,16 @@ from web_security.errors import (
     origin_denied,
     session_invalid,
 )
-from web_security.store import AuthStore, AuthenticatedSession
+from web_security.store import AuthenticatedSession, AuthStore
 
 logger = logging.getLogger(__name__)
+
+MCP_AUTH_SCOPE: ContextVar[str | None] = ContextVar("mcp_auth_scope", default=None)
+MCP_AUTH_TOKEN_ID: ContextVar[str | None] = ContextVar("mcp_auth_token_id", default=None)
+_MCP_PATHS = {"/api/mcp", "/api/mcp/"}
+_LOCAL_HOST = re.compile(
+    r"::1|(?:127\.0\.0\.1|localhost|\[::1\]|testserver)(?::([0-9]{1,5}))?", re.IGNORECASE
+)
 
 # Always public under /api (LAN). Pair exchange is the only unauthenticated
 # LAN mutation that creates a session.
@@ -122,18 +133,27 @@ class WebSecurityMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         try:
-            self._enforce(request)
+            identity = await self._enforce(request)
         except SecurityError as exc:
             response = exc.to_response()
         else:
-            response = await call_next(request)
+            if identity is None:
+                response = await call_next(request)
+            else:
+                scope_token = MCP_AUTH_SCOPE.set(identity[0])
+                id_token = MCP_AUTH_TOKEN_ID.set(identity[1])
+                try:
+                    response = await call_next(request)
+                finally:
+                    MCP_AUTH_TOKEN_ID.reset(id_token)
+                    MCP_AUTH_SCOPE.reset(scope_token)
         self._apply_response_headers(request, response)
         return response
 
     def _apply_response_headers(self, request: Request, response: Response) -> None:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
-        if request.url.path.startswith("/api/auth"):
+        if request.scope["path"].startswith("/api/auth"):
             response.headers["Cache-Control"] = "no-store"
         if self.config.is_lan:
             response.headers.setdefault(
@@ -141,11 +161,30 @@ class WebSecurityMiddleware(BaseHTTPMiddleware):
                 "max-age=31536000",
             )
 
-    def _enforce(self, request: Request) -> None:
+    async def _mcp_identity(self, request: Request) -> tuple[str, str | None]:
+        if not request.state.web_via_trusted_proxy:
+            hosts = request.headers.getlist("host")
+            match = _LOCAL_HOST.fullmatch(hosts[0]) if len(hosts) == 1 else None
+            if not match or (match[1] and int(match[1]) > 65535):
+                raise origin_denied()
+        headers = request.headers.getlist("authorization")
+        if not headers:
+            if self.config.is_lan:
+                raise auth_required()
+            return "library", None
+        parts = headers[0].split()
+        if len(headers) != 1 or len(parts) != 2 or parts[0].lower() != "bearer":
+            raise session_invalid()
+        record = await asyncio.to_thread(self.store.authenticate_agent_token, parts[1])
+        if record is None:
+            raise session_invalid()
+        return record["scope"], record["token_id"]
+
+    async def _enforce(self, request: Request) -> tuple[str, str | None] | None:
         cfg = self.config
         host = peer_host(request)
         method = (request.method or "GET").upper()
-        path = request.url.path or ""
+        path = request.scope["path"]
 
         request.state.web_peer_host = host
         request.state.web_client_ip = host
@@ -153,15 +192,36 @@ class WebSecurityMiddleware(BaseHTTPMiddleware):
         request.state.web_session = None
         request.state.web_security_config = cfg
 
-        if method == "OPTIONS":
-            self._check_peer_network(request, host)
-            return
-
         self._check_peer_network(request, host)
+        if method == "OPTIONS" and path not in _MCP_PATHS:
+            return
 
         origin = _header(request, "origin")
         if origin is not None and not cfg.allowed_origin(origin, peer_host=host):
             raise origin_denied()
+
+        if path in _MCP_PATHS:
+            if (_header(request, "sec-fetch-site") or "").strip().lower() == "cross-site":
+                raise origin_denied()
+            return await self._mcp_identity(request)
+
+        if path.startswith("/api/") and any(
+            value.lower().split(maxsplit=1)[:1] == ["bearer"]
+            for value in request.headers.getlist("authorization")
+        ):
+            raise session_invalid()
+
+        # Pairing opt-out must not allow a proxy client to mint its own session
+        # and then mint hardware credentials. Only direct bootstrap is exempt.
+        direct = is_local_bootstrap_peer(host) and not request.state.web_via_trusted_proxy
+        if cfg.is_lan and (
+            (path.startswith("/api/auth/tokens") and (cfg.pairing_required or not direct))
+            or (path.rstrip("/") == "/api/auth/pairing/new" and not direct)
+        ):
+            session = self._require_session(request)
+            self._require_csrf(request, session)
+            request.state.web_session = session
+            return
 
         # Loopback mode: no session gate; normal API usable without pairing.
         if cfg.is_loopback:
@@ -273,7 +333,11 @@ class WebSecurityMiddleware(BaseHTTPMiddleware):
 
         xf_host = _header(request, "x-forwarded-host")
         expected_host = public_host_from_origin(cfg.public_origin)
-        if not xf_host or xf_host.lower() != expected_host:
+        if (
+            len(request.headers.getlist("x-forwarded-host")) != 1
+            or not xf_host
+            or xf_host.lower() != expected_host
+        ):
             raise network_denied("forwarded host does not match public origin")
 
         origin = _header(request, "origin")

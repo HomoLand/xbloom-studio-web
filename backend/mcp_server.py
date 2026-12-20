@@ -578,12 +578,8 @@ def xbloom_history_list(limit: int = 20) -> dict[str, Any]:
 
     Returns the most recent events (capped by limit). Does not require BLE.
     """
-    state_dir = skill_state_dir()
-    history_path = state_dir / "brew-history.jsonl"
-    if not history_path.is_file():
-        return {"events": [], "summary": {"total": 0}}
-    events = list_events(path=history_path, limit=limit)
-    summary = history_summary(history_path)
+    events = list_events(limit=limit)
+    summary = history_summary()
     return {"events": events, "summary": summary}
 
 
