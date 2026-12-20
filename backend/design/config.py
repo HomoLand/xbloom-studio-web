@@ -19,7 +19,7 @@ DEFAULT_TIMEOUT_S = 60.0
 DEFAULT_PROVIDER_TIMEOUT_S = 45.0
 DEFAULT_OCR_TIMEOUT_S = 15.0
 DEFAULT_ALLOWED_MIME = frozenset({"image/jpeg", "image/png", "image/webp"})
-PROMPT_TEMPLATE_VERSION = "design-v1"
+PROMPT_TEMPLATE_VERSION = "design-v2"
 
 # Request-body budget beyond the image: text (8k) + beverage (32) + multipart framing.
 DESIGN_TEXT_MAX_CHARS = 8000

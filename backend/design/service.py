@@ -14,11 +14,13 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+from design.cabinet_context import build_cabinet_context
 from design.config import DesignConfig, load_design_config
 from design.errors import (
     DesignConfigError,
@@ -69,6 +71,7 @@ class DesignService:
         provider: DesignProvider | None = None,
         knowledge: KnowledgeBundle | None = None,
         ocr: OcrAdapter | None = None,
+        cabinet_context_loader: Callable[[str], str | None] | None = None,
         http_client: httpx.AsyncClient | None = None,
         http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -76,6 +79,7 @@ class DesignService:
         self._provider = provider
         self._knowledge = knowledge
         self._ocr = ocr or default_ocr_adapter(default_timeout_s=config.ocr_timeout_s)
+        self._cabinet_context_loader = cabinet_context_loader or build_cabinet_context
         self._http_client = http_client
         self._http_transport = http_transport
         self._owns_provider = provider is None
@@ -208,12 +212,28 @@ class DesignService:
             else:
                 image_for_provider = None
 
+            cabinet_context: str | None = None
+            cabinet_timeout = min(2.0, max(0.2, self.config.timeout_s * 0.2))
+            try:
+                raw_cabinet = await asyncio.wait_for(
+                    asyncio.to_thread(self._cabinet_context_loader, design_input.text),
+                    timeout=cabinet_timeout,
+                )
+                if isinstance(raw_cabinet, str) and raw_cabinet.strip():
+                    cabinet_context = redact_public_string(
+                        raw_cabinet, api_key=self.config.api_key
+                    )
+            except Exception:
+                logger.debug("cabinet context lookup skipped", exc_info=True)
+                cabinet_context = None
+
             prompt = build_design_prompt(
                 knowledge=knowledge,
                 user_text=design_input.text,
                 ocr_text=ocr_text,
                 has_image=image_for_provider is not None,
                 beverage_hint=design_input.beverage_hint,
+                cabinet_context=cabinet_context,
             )
 
             # First provider attempt.

@@ -78,7 +78,6 @@ def normalize_recipe_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(candidate, dict):
         raise TypeError("recipe candidate must be a dict")
 
-    kind = str(candidate.get("kind", "")).strip().lower()
     top_numeric = {
         "dose_g",
         "grind",
@@ -119,7 +118,7 @@ def normalize_recipe_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
         out["pours"] = normalized_pours
 
     # Default dripper for coffee when omitted (core allows missing; schema recommends Omni).
-    if kind in {"hot", "flash-brew", "iced", "flash"} and not out.get("dripper"):
+    if out.get("kind") in {"hot", "flash-brew"} and not out.get("dripper"):
         out["dripper"] = "Omni Dripper 2"
 
     return out

@@ -29,6 +29,12 @@ REQUIRED_KNOWLEDGE_RELPATHS = (
     "references/tea-brewing.md",
 )
 
+# Optional knowledge files appended when listed in manifest and present on disk.
+OPTIONAL_KNOWLEDGE_RELPATHS = (
+    "references/recipe-baselines.md",
+    "references/web-enrichment.md",
+)
+
 
 @dataclass(frozen=True)
 class KnowledgeBundle:
@@ -42,6 +48,8 @@ class KnowledgeBundle:
     recipe_schema_md: str
     tea_brewing_md: str
     source: str  # "bundle" | "dev_root"
+    recipe_baselines_md: str = ""
+    web_enrichment_md: str = ""
 
     def provenance(self) -> dict[str, str]:
         return {
@@ -59,6 +67,15 @@ def _read_required(root: Path, rel: str) -> str:
             code="knowledge_incomplete",
             details={"missing": rel},
         )
+    return path.read_text(encoding="utf-8")
+
+
+def _read_optional(root: Path, files: dict[str, Any], rel: str) -> str:
+    if rel not in files:
+        return ""
+    path = root / rel
+    if not path.is_file():
+        return ""
     return path.read_text(encoding="utf-8")
 
 
@@ -97,6 +114,8 @@ def _bundle_from_validated(
         recipe_schema_md=_read_required(root, "references/recipe-schema.md"),
         tea_brewing_md=_read_required(root, "references/tea-brewing.md"),
         source=source,
+        recipe_baselines_md=_read_optional(root, files, "references/recipe-baselines.md"),
+        web_enrichment_md=_read_optional(root, files, "references/web-enrichment.md"),
     )
 
 

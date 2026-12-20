@@ -33,8 +33,8 @@ _COFFEE_POUR = {
             "enum": ["none", "before", "after", "both"],
         },
         "pause_s": {"type": "number", "minimum": 0, "maximum": 60},
-        "rpm": {"type": "number", "minimum": 0, "maximum": 120},
-        "flow_ml_s": {"type": "number", "minimum": 3.0, "maximum": 3.5},
+        "rpm": {"type": "number", "enum": [0, 60, 70, 80, 90, 100, 110, 120]},
+        "flow_ml_s": {"type": "number", "enum": [3.0, 3.1, 3.2, 3.3, 3.4, 3.5]},
     },
 }
 
@@ -72,11 +72,21 @@ _COFFEE_RECIPE = {
         "kind": {"type": "string", "enum": ["hot", "flash-brew"]},
         "dripper": {"type": "string", "maxLength": 80},
         "dose_g": {"type": "number", "minimum": 5, "maximum": 18},
-        "grind": {"type": "number", "minimum": 0, "maximum": 75},
+        "grind": {
+            "oneOf": [
+                {"type": "number", "enum": [0]},
+                {"type": "number", "minimum": 35, "maximum": 75},
+            ]
+        },
         "ratio": {"type": "number", "minimum": 8, "maximum": 20},
         "water_ml": {"type": "number", "minimum": 60, "maximum": 540},
         "hot_water_ml": {"type": "number", "minimum": 60, "maximum": 360},
-        "bypass_ml": {"type": "number", "minimum": 0, "maximum": 100},
+        "bypass_ml": {
+            "oneOf": [
+                {"type": "number", "enum": [0]},
+                {"type": "number", "minimum": 5, "maximum": 100},
+            ]
+        },
         "bypass_temp_c": {
             "oneOf": [
                 {"type": "string", "enum": ["RT", "BP"]},
@@ -169,6 +179,58 @@ def get_design_output_schema() -> dict[str, Any]:
     """Return a deep copy of the versioned design output schema."""
 
     return deepcopy(DESIGN_OUTPUT_SCHEMA)
+
+
+def _to_openai_strict_node(node: Any) -> Any:
+    """Recursively convert a Draft 2020-12 schema into OpenAI strict-mode subset.
+
+    OpenAI Structured Outputs (``strict: true``) requires:
+    - ``anyOf`` instead of ``oneOf``
+    - ``additionalProperties: false`` on every object
+    - Every key in ``properties`` listed in ``required`` (optional fields become nullable)
+    - No top-level ``$schema`` / ``$id`` keywords
+    """
+
+    if isinstance(node, list):
+        return [_to_openai_strict_node(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in {"$schema", "$id"}:
+            continue
+        if key == "oneOf":
+            out["anyOf"] = [_to_openai_strict_node(item) for item in value]
+        else:
+            out[key] = _to_openai_strict_node(value)
+
+    if out.get("type") == "object" and isinstance(out.get("properties"), dict):
+        out["additionalProperties"] = False
+        orig_required = set(out.get("required") or [])
+        props = out["properties"]
+        new_props: dict[str, Any] = {}
+        for prop_name, prop_schema in props.items():
+            if prop_name in orig_required or not isinstance(prop_schema, dict):
+                new_props[prop_name] = prop_schema
+            elif "anyOf" in prop_schema and isinstance(prop_schema["anyOf"], list):
+                branches = list(prop_schema["anyOf"])
+                if not any(isinstance(b, dict) and b.get("type") == "null" for b in branches):
+                    branches.append({"type": "null"})
+                new_props[prop_name] = {**prop_schema, "anyOf": branches}
+            else:
+                new_props[prop_name] = {"anyOf": [prop_schema, {"type": "null"}]}
+        out["properties"] = new_props
+        out["required"] = list(new_props.keys())
+
+    return out
+
+
+def get_openai_strict_schema(schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return an OpenAI Structured Outputs ``strict: true`` compatible schema."""
+
+    base = DESIGN_OUTPUT_SCHEMA if schema is None else schema
+    return _to_openai_strict_node(deepcopy(base))
 
 
 def schema_version() -> str:

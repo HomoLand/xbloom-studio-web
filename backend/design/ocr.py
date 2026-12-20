@@ -9,7 +9,7 @@ binary cannot pin the worker; timeouts map to ``DesignTimeoutError``.
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Protocol
 
 from design.config import DEFAULT_OCR_TIMEOUT_S
 from design.errors import DesignConfigError, DesignTimeoutError
@@ -28,6 +28,24 @@ class PytesseractOcrAdapter:
 
     def __init__(self, *, default_timeout_s: float = DEFAULT_OCR_TIMEOUT_S) -> None:
         self.default_timeout_s = default_timeout_s
+        self._lang_detected = False
+        self._lang: str | None = None
+
+    def _detect_lang(self, pytesseract: Any) -> str | None:
+        if self._lang_detected:
+            return self._lang
+        detected: str | None = None
+        try:
+            langs = set(pytesseract.get_languages(config="") or ())
+        except Exception:
+            langs = set()
+        if "chi_sim" in langs and "eng" in langs:
+            detected = "chi_sim+eng"
+        elif "eng" in langs:
+            detected = "eng"
+        self._lang = detected
+        self._lang_detected = True
+        return detected
 
     def extract_text(self, image: SanitizedImage, *, timeout_s: float | None = None) -> str:
         try:
@@ -49,7 +67,11 @@ class PytesseractOcrAdapter:
         try:
             pil_image = decode_for_ocr(image)
             try:
-                text = pytesseract.image_to_string(pil_image, timeout=effective_timeout)
+                kwargs: dict[str, Any] = {"timeout": effective_timeout}
+                lang = self._detect_lang(pytesseract)
+                if lang:
+                    kwargs["lang"] = lang
+                text = pytesseract.image_to_string(pil_image, **kwargs)
             except pytesseract.TesseractNotFoundError as exc:
                 raise DesignConfigError(
                     "Tesseract OCR binary not found; install tesseract or use vision mode",

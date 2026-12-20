@@ -9,7 +9,7 @@ on:
       brew_ref:
         description: "Commit SHA, tag, or branch of HomoLand/xbloom-studio-brew"
         required: false
-        default: "f5cfeb9c12c955575eb6e84ab071490c79c5d97a"
+        default: "76290d41c91bf33c170111d5be7d7903692c9fbe"
         type: string
 
 concurrency:
@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  DEFAULT_BREW_REF: "f5cfeb9c12c955575eb6e84ab071490c79c5d97a"
+  DEFAULT_BREW_REF: "76290d41c91bf33c170111d5be7d7903692c9fbe"
 
 jobs:
   build-oci:

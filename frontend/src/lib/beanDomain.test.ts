@@ -149,6 +149,76 @@ test("resolveFreshnessWindow and evaluateBeanFreshness classify roast, process, 
     evaluateBeanFreshness({ roast_date: null, status: "in_stock" }, now),
     null,
   );
+
+  // High-expansion full hot-air (SteamKissed® / 高膨胀 / 蒸汽烘焙) -> D+4..120, tail 180
+  const skWin = resolveFreshnessWindow({
+    roast_level: "浅烘",
+    process: "水洗",
+    notes: "Buhler SteamKissed® roast",
+  });
+  assert.deepEqual(skWin, {
+    peakStartDay: 4,
+    peakEndDay: 120,
+    tailEndDay: 180,
+    isSealedPod: false,
+  });
+  const skZhWin = resolveFreshnessWindow({
+    roast_level: "蒸汽烘焙 浅烘",
+    process: "日晒",
+  });
+  assert.deepEqual([skZhWin.peakStartDay, skZhWin.peakEndDay, skZhWin.tailEndDay], [4, 120, 180]);
+  const skPeak = evaluateBeanFreshness(
+    {
+      roast_date: "2026-09-22", // D+90
+      roast_level: "浅烘",
+      process: "水洗",
+      notes: "高膨胀全热风",
+      status: "in_stock",
+    },
+    now,
+  );
+  assert.equal(skPeak?.stage, "peak");
+  assert.equal(skPeak?.daysLeftInPeak, 30);
+
+  // Sealed xPod still takes precedence over SteamKissed notes
+  const skPod = resolveFreshnessWindow({
+    roast_level: "浅烘",
+    notes: "SteamKissed®",
+    xpod_xid: "SK01",
+  });
+  assert.equal(skPod.isSealedPod, true);
+  assert.equal(skPod.peakEndDay, 180);
+
+  // Standard full hot-air roaster (Loring / 热风烘) on light non-ferment -> D+5..45, tail 75
+  const loringWin = resolveFreshnessWindow({
+    roast_level: "浅烘",
+    process: "水洗",
+    notes: "Loring S15 roasted",
+  });
+  assert.deepEqual(loringWin, {
+    peakStartDay: 5,
+    peakEndDay: 45,
+    tailEndDay: 75,
+    isSealedPod: false,
+  });
+  const loringZhWin = resolveFreshnessWindow({
+    roast_level: "热风烘 浅烘",
+    process: "水洗",
+  });
+  assert.deepEqual([loringZhWin.peakStartDay, loringZhWin.peakEndDay], [5, 45]);
+  // Loring does NOT override dark, medium, or extended-rest ferment windows
+  assert.deepEqual(
+    resolveFreshnessWindow({ roast_level: "深烘", notes: "Loring S15" }),
+    { peakStartDay: 4, peakEndDay: 25, tailEndDay: 45, isSealedPod: false },
+  );
+  assert.deepEqual(
+    resolveFreshnessWindow({ roast_level: "中烘", notes: "Loring S15" }),
+    { peakStartDay: 5, peakEndDay: 35, tailEndDay: 60, isSealedPod: false },
+  );
+  assert.deepEqual(
+    resolveFreshnessWindow({ roast_level: "浅烘", process: "厌氧日晒", notes: "Loring S15" }),
+    { peakStartDay: 10, peakEndDay: 55, tailEndDay: 85, isSealedPod: false },
+  );
 });
 
 test("estimatedCups floors remaining / dose and handles nulls/invalid doses", () => {
@@ -457,4 +527,20 @@ test("cloudCatalog preserves zero pause_s/temp_c, note, and podsXid/podsName wit
       (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
     }
   }
+});
+
+test("resolveFreshnessWindow uses word boundary for loring so exploring does not false-match", () => {
+  const w = resolveFreshnessWindow({
+    roast_level: "浅烘",
+    process: "水洗",
+    notes: "Still exploring different brew ratios",
+    xpod_xid: null,
+    xpod_recipe: null,
+  });
+  assert.deepEqual(w, {
+    peakStartDay: 7,
+    peakEndDay: 45,
+    tailEndDay: 75,
+    isSealedPod: false,
+  });
 });

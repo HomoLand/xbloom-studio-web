@@ -22,6 +22,7 @@ from design.config import DesignConfig
 from design.errors import DesignConfigError, DesignProviderError, DesignTimeoutError
 from design.image_processing import SanitizedImage
 from design.prompts import DesignPrompt
+from design.schema import get_openai_strict_schema
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,7 @@ class OpenAICompatibleProvider:
             "json_schema": {
                 "name": "xbloom_design_output",
                 "strict": True,
-                "schema": request.prompt.response_schema,
+                "schema": get_openai_strict_schema(request.prompt.response_schema),
             },
         }
         if self._official_deepseek:
@@ -176,11 +177,13 @@ class OpenAICompatibleProvider:
             'with one key "query", a nonempty string of at most 128 characters. '
             "Never include local paths, credentials or personal information."
         )
+        query_timeout = min(request.timeout_s, max(0.2, min(request.timeout_s * 0.25, 15.0)))
+        search_timeout = min(request.timeout_s, max(0.2, min(request.timeout_s * 0.30, 18.0)))
         response = await self._client.post(
             f"{self._base_url}/chat/completions", headers=self._headers(request),
             json={"model": self.model, "messages": messages, "thinking": {"type": "disabled"},
                   "response_format": {"type": "json_object"}, "max_tokens": 256},
-            timeout=min(request.timeout_s, 40),
+            timeout=query_timeout,
         )
         self._check_status(response)
         query_doc = _try_parse_json_object(_extract_message_text(response.json())) or {}
@@ -192,7 +195,7 @@ class OpenAICompatibleProvider:
             await request.on_progress({"kind": "stage", "stage": "searching", "query": query})
         response = await self._client.post(
             "https://api.deepseek.com/v1/tools/search", headers=self._headers(request),
-            json={"query": query, "count": 5, "need_content": True}, timeout=30,
+            json={"query": query, "count": 5, "need_content": True}, timeout=search_timeout,
         )
         self._check_status(response)
         rows = response.json().get("results")

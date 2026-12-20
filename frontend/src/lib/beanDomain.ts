@@ -79,6 +79,8 @@ export type BeanFreshness = {
   progressPct: number;
 };
 
+const HIGH_EXPANSION_ROAST_RE = /steamkissed|高膨胀|蒸汽烘焙/i;
+const HOT_AIR_ROASTER_RE = /\bloring\b|热风烘/i;
 const DARK_ROAST_RE = /深烘|重烘|deep|dark|espresso/i;
 const MEDIUM_DARK_RE = /中深|medium[-\s]?dark/i;
 const MEDIUM_ROAST_RE = /中烘|medium/i;
@@ -90,7 +92,9 @@ const EXTENDED_REST_PROCESS_RE =
  * Resolve resting & peak-flavor day bounds from roast level, process, and capsule sealing.
  */
 export function resolveFreshnessWindow(
-  bean: Pick<BeanRecord, "roast_level" | "process" | "xpod_xid" | "xpod_recipe">,
+  bean: Pick<BeanRecord, "roast_level" | "process" | "xpod_xid" | "xpod_recipe"> & {
+    notes?: string | null;
+  },
 ): FreshnessWindow {
   if (Boolean(bean.xpod_xid?.trim()) || bean.xpod_recipe != null) {
     return {
@@ -102,6 +106,15 @@ export function resolveFreshnessWindow(
   }
   const rl = (bean.roast_level ?? "").trim();
   const proc = (bean.process ?? "").trim();
+  const roastMeta = `${rl} ${(bean.notes ?? "").trim()}`.trim();
+  if (roastMeta && HIGH_EXPANSION_ROAST_RE.test(roastMeta)) {
+    return {
+      peakStartDay: 4,
+      peakEndDay: 120,
+      tailEndDay: 180,
+      isSealedPod: false,
+    };
+  }
   if (rl) {
     if (DARK_ROAST_RE.test(rl) && !MEDIUM_DARK_RE.test(rl)) {
       return {
@@ -131,6 +144,14 @@ export function resolveFreshnessWindow(
       isSealedPod: false,
     };
   }
+  if (roastMeta && HOT_AIR_ROASTER_RE.test(roastMeta)) {
+    return {
+      peakStartDay: 5,
+      peakEndDay: 45,
+      tailEndDay: 75,
+      isSealedPod: false,
+    };
+  }
   return {
     peakStartDay: 7,
     peakEndDay: 45,
@@ -147,7 +168,7 @@ export function evaluateBeanFreshness(
   bean: Pick<
     BeanRecord,
     "roast_date" | "roast_level" | "process" | "status" | "xpod_xid" | "xpod_recipe"
-  >,
+  > & { notes?: string | null },
   now: Date = new Date(),
 ): BeanFreshness | null {
   if (bean.status === "finished") return null;

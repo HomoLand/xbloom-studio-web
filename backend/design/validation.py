@@ -304,6 +304,44 @@ def validate_core_recipe(
     return normalized_out, "coffee", []
 
 
+_OPTIONAL_COFFEE_TOP_KEYS = frozenset(
+    {"dripper", "hot_water_ml", "bypass_ml", "bypass_temp_c", "ice_g", "time", "note"}
+)
+_OPTIONAL_COFFEE_POUR_KEYS = frozenset({"label", "vibration"})
+_OPTIONAL_TEA_POUR_KEYS = frozenset({"label"})
+
+
+def _strip_optional_nulls(work: dict[str, Any]) -> None:
+    """Drop explicit ``null`` values emitted for nullable optional fields by OpenAI strict mode.
+
+    Required fields are left untouched so missing/null required values still fail schema validation.
+    """
+
+    candidate = work.get("recipe_candidate")
+    if isinstance(candidate, dict):
+        kind = str(candidate.get("kind", "")).strip().lower()
+        if kind == "tea":
+            opt_pour_keys = _OPTIONAL_TEA_POUR_KEYS
+        else:
+            for key in list(candidate.keys()):
+                if key in _OPTIONAL_COFFEE_TOP_KEYS and candidate[key] is None:
+                    candidate.pop(key, None)
+            opt_pour_keys = _OPTIONAL_COFFEE_POUR_KEYS
+        pours = candidate.get("pours")
+        if isinstance(pours, list):
+            for pour in pours:
+                if isinstance(pour, dict):
+                    for key in list(pour.keys()):
+                        if key in opt_pour_keys and pour[key] is None:
+                            pour.pop(key, None)
+
+    evidence = work.get("evidence")
+    if isinstance(evidence, list):
+        for item in evidence:
+            if isinstance(item, dict) and "value" in item and item["value"] is None:
+                item.pop("value", None)
+
+
 def validate_design_document(
     raw_text: str,
     parsed: dict[str, Any] | None = None,
@@ -322,6 +360,7 @@ def validate_design_document(
 
     # Normalize the candidate first, place into a copied document, then schema.
     work = deepcopy(document)
+    _strip_optional_nulls(work)
     raw_candidate = work.get("recipe_candidate")
     if isinstance(raw_candidate, dict):
         try:

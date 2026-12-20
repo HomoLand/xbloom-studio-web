@@ -133,6 +133,7 @@ def sanitize_image(
     allowed_mime: frozenset[str],
     max_bytes: int,
     max_pixels: int,
+    max_edge: int = 1600,
 ) -> SanitizedImage:
     """Validate MIME/bytes/pixels, normalize orientation, strip EXIF via re-encode."""
 
@@ -169,6 +170,13 @@ def sanitize_image(
                 oriented = img
             width, height = oriented.size
             _pixel_count_or_reject(width, height, max_pixels)
+
+            if max_edge > 0 and max(width, height) > max_edge:
+                scale = max_edge / float(max(width, height))
+                new_w = max(1, round(width * scale))
+                new_h = max(1, round(height * scale))
+                oriented = oriented.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                width, height = oriented.size
 
             if oriented.mode not in ("RGB", "L"):
                 # Drop alpha / exotic modes so JPEG path is safe; PNG/WEBP keep RGBA when possible.

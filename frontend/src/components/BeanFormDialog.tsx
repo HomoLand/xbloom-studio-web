@@ -592,6 +592,7 @@ export function BeanFormDialog({
                 roast_date: form.roast_date,
                 roast_level: form.roast_level || null,
                 process: form.process || null,
+                notes: form.notes || null,
                 status: form.status,
                 xpod_xid: bean?.xpod_xid ?? preset?.xpod_xid ?? null,
                 xpod_recipe: bean?.xpod_recipe ?? preset?.xpod_recipe ?? null,
