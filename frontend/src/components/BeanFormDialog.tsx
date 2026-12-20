@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Trash2 } from "lucide-react";
+import { Radio, Trash2, Unlink } from "lucide-react";
 import {
   api,
   type BeanCreateInput,
   type BeanRecord,
   type BeanStatus,
   type BeanUpdateInput,
+  type XpodRecipeMeta,
 } from "../api";
 import { useI18n } from "../i18n/I18nContext";
 import {
   beanPackCounts,
   formatPackNumber,
 } from "../lib/beanDomain";
+import { normalizeWireXpodXid } from "../lib/nfcXpod";
 import {
   Alert,
   Button,
@@ -23,9 +25,19 @@ import {
   cx,
 } from "./ui";
 
+export type BeanCreatePreset = {
+  name?: string;
+  pack_unit?: string | null;
+  pack_size_g?: number | null;
+  xpod_xid?: string | null;
+  xpod_recipe?: XpodRecipeMeta | null;
+  notes?: string | null;
+};
+
 type Props = {
   open: boolean;
   bean: BeanRecord | null;
+  preset?: BeanCreatePreset | null;
   onClose: () => void;
   onSaved: (bean: BeanRecord) => void;
   onDeleted?: (beanId: string) => void;
@@ -53,10 +65,42 @@ type FormState = {
   pack_size_g: string;
   total_packs: string;
   remaining_packs: string;
+  xpod_xid: string;
   notes: string;
 };
 
-function initialForm(bean: BeanRecord | null, defaultUnit: string): FormState {
+function initialForm(
+  bean: BeanRecord | null,
+  defaultUnit: string,
+  preset?: BeanCreatePreset | null,
+): FormState {
+  if (!bean && preset) {
+    const rawXid = preset.xpod_xid ?? "";
+    const normalizedXid = normalizeWireXpodXid(rawXid);
+    return {
+      name: preset.name ?? "",
+      roaster: "",
+      status: "in_stock",
+      origin: "",
+      process: "",
+      roast_level: "",
+      altitude: "",
+      flavor_notes: "",
+      roast_date: "",
+      track_mode: "packs",
+      weight_g: "",
+      remaining_g: "",
+      pack_unit: preset.pack_unit?.trim() || defaultUnit,
+      pack_size_g:
+        preset.pack_size_g != null && Number.isFinite(preset.pack_size_g)
+          ? String(preset.pack_size_g)
+          : "15",
+      total_packs: "",
+      remaining_packs: "",
+      xpod_xid: normalizedXid ?? rawXid.trim().toUpperCase().slice(0, 6),
+      notes: preset.notes ?? "",
+    };
+  }
   const packCounts = bean ? beanPackCounts(bean) : null;
   return {
     name: bean?.name ?? "",
@@ -79,6 +123,7 @@ function initialForm(bean: BeanRecord | null, defaultUnit: string): FormState {
       packCounts?.remaining != null
         ? formatPackNumber(packCounts.remaining)
         : "",
+    xpod_xid: bean?.xpod_xid ?? "",
     notes: bean?.notes ?? "",
   };
 }
@@ -102,6 +147,7 @@ function roundWeight(n: number): number {
 export function BeanFormDialog({
   open,
   bean,
+  preset,
   onClose,
   onSaved,
   onDeleted,
@@ -110,7 +156,10 @@ export function BeanFormDialog({
   const defaultUnit = locale === "en" ? "pack" : "条";
   const unitPresets = locale === "en" ? EN_UNIT_PRESETS : ZH_UNIT_PRESETS;
   const [form, setForm] = useState<FormState>(() =>
-    initialForm(bean, defaultUnit),
+    initialForm(bean, defaultUnit, preset),
+  );
+  const [xpodRecipe, setXpodRecipe] = useState<XpodRecipeMeta | null>(() =>
+    bean ? (bean.xpod_recipe ?? null) : (preset?.xpod_recipe ?? null),
   );
   const initialPackRef = useRef<{
     total_packs: string;
@@ -127,8 +176,12 @@ export function BeanFormDialog({
 
   useEffect(() => {
     if (!open) return;
-    const init = initialForm(bean, locale === "en" ? "pack" : "条");
+    const unit = locale === "en" ? "pack" : "条";
+    const init = initialForm(bean, unit, preset);
     setForm(init);
+    setXpodRecipe(
+      bean ? (bean.xpod_recipe ?? null) : (preset?.xpod_recipe ?? null),
+    );
     initialPackRef.current = {
       total_packs: init.total_packs,
       remaining_packs: init.remaining_packs,
@@ -136,7 +189,7 @@ export function BeanFormDialog({
     setError(null);
     setConfirmDelete(false);
     setBusy(false);
-  }, [open, bean, locale]);
+  }, [open, bean, preset, locale]);
 
   const setField = <K extends keyof FormState>(key: K, value: FormState[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -155,6 +208,13 @@ export function BeanFormDialog({
     const name = form.name.trim();
     if (!name) {
       setError(t("beans.nameRequired"));
+      return;
+    }
+
+    const rawXid = form.xpod_xid.trim();
+    const normalizedXid = rawXid ? normalizeWireXpodXid(rawXid) : null;
+    if (rawXid && !normalizedXid) {
+      setError(t("beans.invalidXpodXid"));
       return;
     }
 
@@ -268,6 +328,8 @@ export function BeanFormDialog({
           pack_unit: targetPackUnit,
           pack_size_g: targetPackSizeG,
           notes: normStr(form.notes),
+          ...(normalizedXid ? { xpod_xid: normalizedXid } : {}),
+          ...(xpodRecipe ? { xpod_recipe: xpodRecipe } : {}),
         };
         const res = await api.createBean(body);
         onSaved(res.bean);
@@ -315,6 +377,21 @@ export function BeanFormDialog({
       const prevRemaining = bean.remaining_g ?? null;
       if (targetRemainingG !== prevRemaining) {
         patch.remaining_g = targetRemainingG;
+      }
+      const prevXid =
+        normalizeWireXpodXid(bean.xpod_xid ?? null) ??
+        normStr(bean.xpod_xid ?? "");
+      if (normalizedXid !== prevXid) {
+        patch.xpod_xid = normalizedXid;
+      }
+      const prevXpodRecipe = bean.xpod_recipe ?? null;
+      if (xpodRecipe === null && prevXpodRecipe != null) {
+        patch.xpod_recipe = null;
+      } else if (
+        xpodRecipe !== null &&
+        JSON.stringify(xpodRecipe) !== JSON.stringify(prevXpodRecipe)
+      ) {
+        patch.xpod_recipe = xpodRecipe;
       }
 
       if (Object.keys(patch).length === 0) {
@@ -657,6 +734,62 @@ export function BeanFormDialog({
               </p>
             </div>
           )}
+        </div>
+
+        <div className="space-y-2.5 rounded-xl border border-line bg-surface-2/60 p-3">
+          <Field label={t("beans.fieldXpodXid")} htmlFor="bean-xpod-xid">
+            <TextInput
+              id="bean-xpod-xid"
+              data-testid="bean-xpod-xid-input"
+              maxLength={6}
+              value={form.xpod_xid}
+              onChange={(e) =>
+                setField(
+                  "xpod_xid",
+                  e.target.value.replace(/[a-z]/g, (c) => c.toUpperCase()),
+                )
+              }
+              placeholder={t("beans.fieldXpodXidPlaceholder")}
+              className="font-mono uppercase tracking-wider"
+              disabled={busy}
+            />
+          </Field>
+          <p className="text-xs text-ink-faint">{t("beans.fieldXpodXidHint")}</p>
+
+          {xpodRecipe ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand/30 bg-brand/8 px-3 py-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <Radio className="h-3.5 w-3.5 shrink-0 text-brand" aria-hidden />
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-medium text-ink">
+                    {xpodRecipe.name}
+                  </div>
+                  <div className="truncate text-[11px] tabular-nums text-ink-muted">
+                    {xpodRecipe.grind != null && xpodRecipe.grind > 0
+                      ? t("beans.xpodRecipeMetaGrind")
+                          .replace("{dose}", String(xpodRecipe.dose_g ?? "—"))
+                          .replace("{grind}", String(xpodRecipe.grind))
+                          .replace("{water}", String(xpodRecipe.water_ml ?? "—"))
+                          .replace("{n}", String(xpodRecipe.pours?.length ?? 0))
+                      : t("beans.xpodRecipeMeta")
+                          .replace("{dose}", String(xpodRecipe.dose_g ?? "—"))
+                          .replace("{water}", String(xpodRecipe.water_ml ?? "—"))
+                          .replace("{n}", String(xpodRecipe.pours?.length ?? 0))}
+                  </div>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-7 shrink-0 px-2.5 text-[11px]"
+                disabled={busy}
+                onClick={() => setXpodRecipe(null)}
+              >
+                <Unlink className="h-3 w-3" aria-hidden />
+                {t("beans.xpodRecipeUnlink")}
+              </Button>
+            </div>
+          ) : null}
         </div>
 
         <Field label={t("beans.fieldNotes")} htmlFor="bean-notes">

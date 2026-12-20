@@ -20,6 +20,41 @@ export function isCoffeeContent(content: RecipeContent): content is CoffeeRecipe
   return kind === "hot" || kind === "flash-brew";
 }
 
+/** True when a coffee recipe targets an xPod capsule dripper (NFC-only). */
+export function isXpodRecipeContent(
+  content: RecipeContent | null | undefined,
+): boolean {
+  if (!content || !isCoffeeContent(content)) return false;
+  const dripper = content.dripper;
+  return typeof dripper === "string" && dripper.trim().toLowerCase().includes("xpod");
+}
+
+/**
+ * True when a recipe must not be executed over Omni BLE (xPod, product row,
+ * explicit executable=false, or catalog envelope marker).
+ */
+export function isNonExecutableXpodRecipe(
+  content: RecipeContent | null | undefined,
+  metadata?: Record<string, unknown> | null,
+): boolean {
+  if (isXpodRecipeContent(content)) return true;
+  if (!metadata || typeof metadata !== "object") return false;
+  if (metadata.executable === false) return true;
+  if (metadata.cloud_origin === "product") return true;
+  if (typeof metadata.xpod_xid === "string" && metadata.xpod_xid.trim().length > 0) {
+    return true;
+  }
+  const env = metadata.catalog_envelope;
+  if (env && typeof env === "object" && !Array.isArray(env)) {
+    const envObj = env as Record<string, unknown>;
+    if (envObj.executable === false) return true;
+    if (envObj.xpod && typeof envObj.xpod === "object" && !Array.isArray(envObj.xpod)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function storageKindOf(content: RecipeContent): "coffee" | "tea" {
   return isTeaContent(content) ? "tea" : "coffee";
 }

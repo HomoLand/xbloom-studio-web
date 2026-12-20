@@ -87,6 +87,8 @@ export default function Settings() {
   const [machineMsg, setMachineMsg] = useState<string | null>(null);
   const [bridgeSnap, setBridgeSnap] = useState<{
     reachable: boolean | null;
+    connected: boolean;
+    activeWorkflow: boolean;
     detail: string;
   } | null>(null);
   const [bridgeBusy, setBridgeBusy] = useState(false);
@@ -95,28 +97,48 @@ export default function Settings() {
     setBridgeBusy(true);
     try {
       const st = await api.bridge();
+      const connected = Boolean(st?.connected);
+      const activeWorkflow = Boolean(st?.active_workflow_id);
       const phase =
         st && typeof st === "object"
           ? String(
               (st as { phase?: string; connected?: boolean }).phase ??
-                ((st as { connected?: boolean }).connected
-                  ? "connected"
-                  : "unknown"),
+                (connected ? "connected" : "unknown"),
             )
           : "unknown";
       setBridgeSnap({
         reachable: true,
+        connected,
+        activeWorkflow,
         detail: phase,
       });
     } catch (e) {
       setBridgeSnap({
         reachable: false,
+        connected: false,
+        activeWorkflow: false,
         detail: e instanceof Error ? e.message : String(e),
       });
     } finally {
       setBridgeBusy(false);
     }
   }, []);
+
+  const disconnectBridge = useCallback(async () => {
+    setBridgeBusy(true);
+    try {
+      await api.disconnect();
+      await refreshBridge();
+    } catch (e) {
+      setBridgeSnap((prev) => ({
+        reachable: prev?.reachable ?? true,
+        connected: prev?.connected ?? false,
+        activeWorkflow: prev?.activeWorkflow ?? false,
+        detail: e instanceof Error ? e.message : String(e),
+      }));
+      setBridgeBusy(false);
+    }
+  }, [refreshBridge]);
 
   useEffect(() => {
     if (driver === "bridge") void refreshBridge();
@@ -1090,6 +1112,16 @@ export default function Settings() {
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden />
                     {t("settings.bridgeRefresh")}
                   </Button>
+                  {bridgeSnap?.connected && !bridgeSnap.activeWorkflow ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={bridgeBusy}
+                      onClick={() => void disconnectBridge()}
+                    >
+                      {t("settings.disconnect")}
+                    </Button>
+                  ) : null}
                 </div>
                 {bridgeSnap?.detail ? (
                   <p className="text-xs text-ink-faint">{bridgeSnap.detail}</p>

@@ -139,8 +139,13 @@ def account_request(body: RequestBody, response: Response) -> Any:
         raise HTTPException(409, "xBloom account login required; sign in in Settings")
     if body.form.get("hostSession") != record["id"]:
         raise HTTPException(409, "xBloom account changed; retry with the current account")
-    # The caller chooses the operation, never the host, bearer token or account identity.
+    # The caller chooses the operation and bounded pagination, never the host,
+    # bearer token, or account identity.
     form = {**body.form, **record["session"]}
+    for key, (lo, hi) in (("pageNumber", (1, 50)), ("countPerPage", (1, 200))):
+        raw_val = body.form.get(key)
+        if isinstance(raw_val, int) and not isinstance(raw_val, bool) and lo <= raw_val <= hi:
+            form[key] = raw_val
     for key in ("hostSession", "password", "email"):
         form.pop(key, None)
     if body.endpoint in {"tuRecipeAdd.tuhtml", "tuRecipeDelete.tuhtml"} | _share_endpoints:

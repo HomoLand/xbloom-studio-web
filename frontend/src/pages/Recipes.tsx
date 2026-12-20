@@ -16,6 +16,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Share2,
@@ -24,13 +25,17 @@ import {
 } from "lucide-react";
 import {
   api,
+  ApiError,
   type BeanRecord,
   type BeanStatus,
   type RecipeContent,
   type RecipeRecord,
   type RecipeRevision,
 } from "../api";
-import { BeanFormDialog } from "../components/BeanFormDialog";
+import {
+  BeanFormDialog,
+  type BeanCreatePreset,
+} from "../components/BeanFormDialog";
 import { BeanStashPanel } from "../components/BeanStashPanel";
 import {
   BrewConfirmDialog,
@@ -81,9 +86,15 @@ import {
 import {
   applyCoffeeGrinderRpm,
   isCoffeeContent,
+  isNonExecutableXpodRecipe,
   isTeaContent,
   recipeDisplayName,
 } from "../lib/recipeDomain";
+import {
+  extractXpodRecipeFromRecord,
+  findBeanByXpodXid,
+  normalizeWireXpodXid,
+} from "../lib/nfcXpod";
 import {
   downloadText,
   exportRecipesJson,
@@ -130,7 +141,7 @@ function writeHideOfficialPref(value: boolean): void {
 
 export default function Recipes() {
   const navigate = useNavigate();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { driver } = useMachine();
   const [searchParams, setSearchParams] = useSearchParams();
   const staticDeploy = isStaticDeploy();
@@ -163,12 +174,18 @@ export default function Recipes() {
   const [randomOpen, setRandomOpen] = useState(false);
   const [detailMenuOpen, setDetailMenuOpen] = useState(false);
   const [cloudBusy, setCloudBusy] = useState<string | null>(null);
-  const [kindFilter, setKindFilter] = useState<"all" | "coffee" | "tea">("all");
+  const [kindFilter, setKindFilter] = useState<
+    "all" | "coffee" | "tea" | "xpod"
+  >("all");
   const [query, setQuery] = useState("");
   const [shareInput, setShareInput] = useState("");
 
   const [beanDialogOpen, setBeanDialogOpen] = useState(false);
   const [editingBean, setEditingBean] = useState<BeanRecord | null>(null);
+  const [beanCreatePreset, setBeanCreatePreset] =
+    useState<BeanCreatePreset | null>(null);
+  const [xpodBindBeanId, setXpodBindBeanId] = useState("");
+  const [xpodBindBusy, setXpodBindBusy] = useState(false);
   const [beanLinkBusy, setBeanLinkBusy] = useState(false);
   const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null);
 
@@ -204,6 +221,26 @@ export default function Recipes() {
   const availableBeansCount = useMemo(
     () => beans.filter((b) => isBeanAvailable(b)).length,
     [beans],
+  );
+
+  const xpodRecipesCount = useMemo(
+    () =>
+      recipes.filter((r) => {
+        const c =
+          (r.latest_revision?.content as RecipeContent | undefined) ??
+          getLocalRecipe(r.recipe_id)?.content;
+        return isNonExecutableXpodRecipe(c, r.metadata);
+      }).length,
+    [recipes],
+  );
+
+  const randomPool = useMemo(
+    () =>
+      recipes.filter((r) => {
+        const c = r.latest_revision?.content as RecipeContent | undefined;
+        return !isNonExecutableXpodRecipe(c, r.metadata);
+      }),
+    [recipes],
   );
 
   const loadBeans = useCallback(async (opts?: { syncBrews?: boolean }) => {
@@ -350,7 +387,7 @@ export default function Recipes() {
       const next = new URLSearchParams(searchParams);
       next.delete("random");
       setSearchParams(next, { replace: true });
-      if (recipes.length > 0 && cloudBusyRef.current == null) {
+      if (randomPool.length > 0 && cloudBusyRef.current == null) {
         activeSelectedRef.current = null;
         setSelectedId(null);
         setDetail(null);
@@ -368,9 +405,41 @@ export default function Recipes() {
     openDetail,
     setSearchParams,
     recipes.length,
+    randomPool.length,
   ]);
 
   const content: RecipeContent | null = latest?.content ?? null;
+  const detailIsXpod =
+    detail != null && isNonExecutableXpodRecipe(content, detail.metadata);
+  const detailXpodExtracted = useMemo(
+    () => (detail && detailIsXpod ? extractXpodRecipeFromRecord(detail) : null),
+    [detail, detailIsXpod],
+  );
+  const detailXpodMatchedBean = useMemo(() => {
+    if (!detailXpodExtracted) return null;
+    const byXid = findBeanByXpodXid(beans, detailXpodExtracted.xpod_xid);
+    if (byXid) return byXid;
+    return (
+      beans.find(
+        (b) => b.xpod_recipe?.name === detailXpodExtracted.xpod_recipe.name,
+      ) ?? null
+    );
+  }, [beans, detailXpodExtracted]);
+
+  useEffect(() => {
+    if (!detail || !detailIsXpod) {
+      setXpodBindBeanId("");
+      return;
+    }
+    if (detailXpodMatchedBean) {
+      setXpodBindBeanId(detailXpodMatchedBean.bean_id);
+    } else {
+      setXpodBindBeanId((prev) =>
+        prev && beans.some((b) => b.bean_id === prev) ? prev : "",
+      );
+    }
+  }, [detail, detailIsXpod, detailXpodMatchedBean, beans]);
+
   const closeDetail = () => {
     activeSelectedRef.current = null;
     setSelectedId(null);
@@ -387,7 +456,9 @@ export default function Recipes() {
   };
 
   const canBrewContent =
-    content != null && (isCoffeeContent(content) || isTeaContent(content));
+    content != null &&
+    !detailIsXpod &&
+    (isCoffeeContent(content) || isTeaContent(content));
   const canBrew =
     canBrewContent && (driver === "web-bluetooth" || driver === "bridge");
 
@@ -395,6 +466,7 @@ export default function Recipes() {
     !staticDeploy &&
     inStockOnly &&
     kindFilter !== "tea" &&
+    kindFilter !== "xpod" &&
     beanIndex.inStockRecipeIds.size > 0;
 
   const filteredRecipes = useMemo(() => {
@@ -403,14 +475,24 @@ export default function Recipes() {
       const c =
         (r.latest_revision?.content as RecipeContent | undefined) ??
         getLocalRecipe(r.recipe_id)?.content;
-      if (hideOfficial && r.source === "official") return false;
-      if (effectiveInStockFilter && !beanIndex.inStockRecipeIds.has(r.recipe_id)) {
-        return false;
-      }
-      if (kindFilter === "tea") {
-        if (!c || !isTeaContent(c)) return false;
-      } else if (kindFilter === "coffee") {
-        if (!c || !isCoffeeContent(c)) return false;
+      const isXpod = isNonExecutableXpodRecipe(c, r.metadata);
+      // Selecting xPod explicitly bypasses hideOfficial so synced official
+      // capsule recipes are immediately discoverable.
+      if (kindFilter === "xpod") {
+        if (!isXpod) return false;
+      } else {
+        if (hideOfficial && r.source === "official") return false;
+        if (
+          effectiveInStockFilter &&
+          !beanIndex.inStockRecipeIds.has(r.recipe_id)
+        ) {
+          return false;
+        }
+        if (kindFilter === "tea") {
+          if (!c || !isTeaContent(c)) return false;
+        } else if (kindFilter === "coffee") {
+          if (!c || !isCoffeeContent(c)) return false;
+        }
       }
       if (!q) return true;
       const name = (r.name || (c ? recipeDisplayName(c) : "")).toLowerCase();
@@ -455,6 +537,7 @@ export default function Recipes() {
     detail != null &&
     detailIsHost &&
     !detailIsArchived &&
+    !detailIsXpod &&
     detail.source !== "official" &&
     content != null &&
     isCoffeeContent(content);
@@ -906,12 +989,75 @@ export default function Recipes() {
     const rev = recipe.latest_revision;
     const c = targetContent ?? rev?.content;
     if (!rev || !c) return;
+    if (isNonExecutableXpodRecipe(c, recipe.metadata)) {
+      setError(t("brew.xpodNfcOnly"));
+      return;
+    }
     setBrewTarget({
       recipeRevisionId: rev.revision_id,
       content: c,
       recipeName: recipe.name,
       beanId: recipeBeanId(recipe),
+      metadata: recipe.metadata,
     });
+  };
+
+  const handleBindXpodToBean = async () => {
+    if (!detailXpodExtracted || !xpodBindBeanId || xpodBindBusy) return;
+    const targetBean = beans.find((b) => b.bean_id === xpodBindBeanId);
+    if (!targetBean) return;
+    setError(null);
+    setInfo(null);
+    setXpodBindBusy(true);
+    const validXid = normalizeWireXpodXid(detailXpodExtracted.xpod_xid);
+    const includeXid = Boolean(validXid && !targetBean.xpod_xid);
+    try {
+      await api.updateBean(targetBean.bean_id, {
+        xpod_recipe: detailXpodExtracted.xpod_recipe,
+        ...(includeXid && validXid ? { xpod_xid: validXid } : {}),
+      });
+      setInfo(
+        t("recipes.xpodBoundToast").replace("{name}", targetBean.name),
+      );
+      await loadBeans();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && includeXid && validXid) {
+        try {
+          await api.updateBean(targetBean.bean_id, {
+            xpod_recipe: detailXpodExtracted.xpod_recipe,
+          });
+          setInfo(
+            t("recipes.xpodBoundXidConflictToast")
+              .replace("{name}", targetBean.name)
+              .replace("{xid}", validXid),
+          );
+          await loadBeans();
+        } catch (retryErr) {
+          setError(
+            retryErr instanceof Error ? retryErr.message : String(retryErr),
+          );
+        }
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setXpodBindBusy(false);
+    }
+  };
+
+  const handleCreateXpodBean = () => {
+    if (!detailXpodExtracted) return;
+    const preset: BeanCreatePreset = {
+      name: detailXpodExtracted.xpod_recipe.name,
+      pack_unit: locale === "en" ? "pod" : "发",
+      pack_size_g: detailXpodExtracted.defaultPackSizeG,
+      xpod_xid: detailXpodExtracted.xpod_xid,
+      xpod_recipe: detailXpodExtracted.xpod_recipe,
+    };
+    closeDetail();
+    setEditingBean(null);
+    setBeanCreatePreset(preset);
+    setBeanDialogOpen(true);
   };
 
   const renderBadges = (r: RecipeRecord, local?: LocalRecipeEntry | null) => {
@@ -923,6 +1069,10 @@ export default function Recipes() {
     const cloudState = getRecipeCloudState(r, local);
     const linkedBeanId = recipeBeanId(r);
     const linkedBean = linkedBeanId ? beanIndex.byId.get(linkedBeanId) : null;
+    const badgeContent =
+      (r.latest_revision?.content as RecipeContent | undefined) ??
+      local?.content;
+    const isXpodBadge = isNonExecutableXpodRecipe(badgeContent, r.metadata);
     return (
       <div className="flex flex-wrap items-center gap-1.5">
         <StatusPill
@@ -944,6 +1094,9 @@ export default function Recipes() {
                 ? t("recipes.design")
                 : t("recipes.user")}
         </StatusPill>
+        {isXpodBadge ? (
+          <StatusPill tone="amber">xPod</StatusPill>
+        ) : null}
         {source !== "official" && cloudState.isOwned ? (
           <StatusPill tone="blue">{t("recipes.syncedApp")}</StatusPill>
         ) : null}
@@ -983,7 +1136,9 @@ export default function Recipes() {
               size="sm"
               variant="brand"
               data-testid="recipes-random-btn"
-              disabled={loading || cloudBusy != null || recipes.length === 0}
+              disabled={
+                loading || cloudBusy != null || randomPool.length === 0
+              }
               onClick={openRandom}
             >
               <Dices className="h-3.5 w-3.5" aria-hidden />
@@ -1039,10 +1194,12 @@ export default function Recipes() {
           isStatic={staticDeploy}
           onCreateBean={() => {
             setEditingBean(null);
+            setBeanCreatePreset(null);
             setBeanDialogOpen(true);
           }}
           onEditBean={(bean) => {
             setEditingBean(bean);
+            setBeanCreatePreset(null);
             setBeanDialogOpen(true);
           }}
           onQuickStatus={handleQuickBeanStatus}
@@ -1212,14 +1369,37 @@ export default function Recipes() {
             <div className="flex flex-wrap items-center gap-2">
               <Segmented
                 ariaLabel={t("recipes.filterKind")}
-                value={kindFilter}
-                onChange={setKindFilter}
+                value={kindFilter === "xpod" ? "all" : kindFilter}
+                onChange={(val) => setKindFilter(val)}
                 options={[
                   { value: "all", label: t("recipes.filterAll") },
                   { value: "coffee", label: t("recipes.filterCoffee") },
                   { value: "tea", label: t("recipes.filterTea") },
                 ]}
               />
+              {xpodRecipesCount > 0 ? (
+                <button
+                  type="button"
+                  aria-pressed={kindFilter === "xpod"}
+                  data-testid="recipes-filter-xpod"
+                  onClick={() =>
+                    setKindFilter((prev) => (prev === "xpod" ? "all" : "xpod"))
+                  }
+                  className={cx(
+                    "inline-flex h-8 items-center gap-1 rounded-full border px-3 text-xs font-medium transition-colors",
+                    "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40",
+                    kindFilter === "xpod"
+                      ? "border-brand/50 bg-brand/15 text-brand-soft"
+                      : "border-line bg-surface-2 text-ink-muted hover:text-ink",
+                  )}
+                >
+                  <Radio className="h-3 w-3" aria-hidden />
+                  {t("recipes.filterXpod").replace(
+                    "{n}",
+                    String(xpodRecipesCount),
+                  )}
+                </button>
+              ) : null}
               <button
                 type="button"
                 aria-pressed={hideOfficial}
@@ -1237,7 +1417,8 @@ export default function Recipes() {
               </button>
               {!staticDeploy &&
               beanIndex.inStockRecipeIds.size > 0 &&
-              kindFilter !== "tea" ? (
+              kindFilter !== "tea" &&
+              kindFilter !== "xpod" ? (
                 <button
                   type="button"
                   aria-pressed={inStockOnly}
@@ -1297,6 +1478,7 @@ export default function Recipes() {
                       !r.archived_at &&
                       Boolean(r.latest_revision) &&
                       r.source !== "official";
+                    const cardIsXpod = isNonExecutableXpodRecipe(c, r.metadata);
                     return (
                       <li key={r.recipe_id} className="min-w-0">
                         {c ? (
@@ -1307,15 +1489,22 @@ export default function Recipes() {
                             badge={renderBadges(r, entry)}
                           >
                             <div className="flex flex-wrap items-center gap-2">
-                              <Button
-                                variant="primary"
-                                size="sm"
-                                disabled={!r.latest_revision}
-                                onClick={() => openBrew(r, c)}
-                              >
-                                <Play size={14} aria-hidden />
-                                {t("design.use")}
-                              </Button>
+                              {cardIsXpod ? (
+                                <StatusPill tone="amber">
+                                  <Radio className="mr-1 h-3 w-3" aria-hidden />
+                                  {t("recipes.xpodNfcBrew")}
+                                </StatusPill>
+                              ) : (
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  disabled={!r.latest_revision}
+                                  onClick={() => openBrew(r, c)}
+                                >
+                                  <Play size={14} aria-hidden />
+                                  {t("design.use")}
+                                </Button>
+                              )}
                               <Button
                                 size="sm"
                                 onClick={() => openDetail(r.recipe_id)}
@@ -1352,7 +1541,7 @@ export default function Recipes() {
               )}
             </Panel>
 
-            <SlotProgrammer recipes={recipes} />
+            <SlotProgrammer recipes={randomPool} />
           </div>
         </>
       )}
@@ -1361,7 +1550,12 @@ export default function Recipes() {
         open={selectedId != null}
         title={t("recipeCard.details")}
         onClose={closeDetail}
-        busy={cloudBusy != null || beanLinkBusy || archiveBusyId != null}
+        busy={
+          cloudBusy != null ||
+          beanLinkBusy ||
+          xpodBindBusy ||
+          archiveBusyId != null
+        }
         size="lg"
       >
         {!detail || !latest || !content ? (
@@ -1417,6 +1611,80 @@ export default function Recipes() {
               </div>
             ) : (
               <>
+                {!staticDeploy && detailIsXpod && detailXpodExtracted ? (
+                  <div className="space-y-2.5 rounded-xl border border-brand/30 bg-brand/8 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-ink">
+                        <Radio className="h-3.5 w-3.5 text-brand" aria-hidden />
+                        <span>{t("recipes.xpodBindSection")}</span>
+                      </div>
+                      {detailXpodExtracted.xpod_xid ? (
+                        <StatusPill tone="amber">
+                          <span className="font-mono">
+                            {t("recipes.xpodXidTag").replace(
+                              "{xid}",
+                              detailXpodExtracted.xpod_xid,
+                            )}
+                          </span>
+                        </StatusPill>
+                      ) : null}
+                    </div>
+                    <p className="text-xs text-ink-muted">
+                      {t("recipes.xpodBindHint")}
+                    </p>
+                    {detailXpodMatchedBean ? (
+                      <p className="text-xs text-accent-green">
+                        {t("recipes.xpodBindMatched").replace(
+                          "{name}",
+                          detailXpodMatchedBean.name,
+                        )}
+                      </p>
+                    ) : null}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {beans.length > 0 ? (
+                        <>
+                          <Select
+                            aria-label={t("recipes.xpodBindSection")}
+                            className="h-8 min-w-[160px] flex-1 text-xs"
+                            value={xpodBindBeanId}
+                            disabled={xpodBindBusy}
+                            onChange={(e) => setXpodBindBeanId(e.target.value)}
+                          >
+                            <option value="">
+                              {t("recipes.xpodBindSelectPlaceholder")}
+                            </option>
+                            {beans.map((b) => (
+                              <option key={b.bean_id} value={b.bean_id}>
+                                {b.name}
+                                {b.xpod_xid ? ` (${b.xpod_xid})` : ""}
+                              </option>
+                            ))}
+                          </Select>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={!xpodBindBeanId || xpodBindBusy}
+                            onClick={() => void handleBindXpodToBean()}
+                          >
+                            {xpodBindBusy
+                              ? t("common.loading")
+                              : t("recipes.xpodBindAction")}
+                          </Button>
+                        </>
+                      ) : null}
+                      <Button
+                        size="sm"
+                        variant="brand"
+                        disabled={xpodBindBusy}
+                        onClick={handleCreateXpodBean}
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden />
+                        {t("recipes.xpodCreateAndBind")}
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+
                 {detailCanLinkBean && beans.length > 0 ? (
                   <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface-2 px-3 py-2">
                     <label
@@ -1473,23 +1741,31 @@ export default function Recipes() {
                 ) : null}
 
                 <div className="relative flex flex-wrap items-center gap-2 pt-1">
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={!canBrew || beanLinkBusy}
-                    onClick={() => {
-                      setBrewTarget({
-                        recipeRevisionId: latest.revision_id,
-                        content,
-                        recipeName: detail.name,
-                        beanId: recipeBeanId(detail),
-                      });
-                      closeDetail();
-                    }}
-                  >
-                    <Play className="h-3.5 w-3.5" aria-hidden />
-                    {t("recipes.brew")}
-                  </Button>
+                  {detailIsXpod ? (
+                    <StatusPill tone="amber">
+                      <Radio className="mr-1 h-3 w-3" aria-hidden />
+                      {t("recipes.xpodNfcBrew")}
+                    </StatusPill>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!canBrew || beanLinkBusy}
+                      onClick={() => {
+                        setBrewTarget({
+                          recipeRevisionId: latest.revision_id,
+                          content,
+                          recipeName: detail.name,
+                          beanId: recipeBeanId(detail),
+                          metadata: detail.metadata,
+                        });
+                        closeDetail();
+                      }}
+                    >
+                      <Play className="h-3.5 w-3.5" aria-hidden />
+                      {t("recipes.brew")}
+                    </Button>
+                  )}
                   <Link
                     to={`/recipes/edit?id=${encodeURIComponent(detail.recipe_id)}${detailIsHost ? "&host=1" : ""}`}
                     className="inline-flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface-2 px-3 text-xs font-medium text-ink hover:bg-surface-3"
@@ -1667,7 +1943,7 @@ export default function Recipes() {
                     ) : null}
                   </div>
 
-                  {!canBrew && !canBrewContent ? (
+                  {!detailIsXpod && !canBrew && !canBrewContent ? (
                     <span className="text-xs text-ink-muted">
                       {t("recipes.needBrewable")}
                     </span>
@@ -1692,27 +1968,31 @@ export default function Recipes() {
       <BeanFormDialog
         open={beanDialogOpen}
         bean={editingBean}
+        preset={beanCreatePreset}
         onClose={() => {
           setBeanDialogOpen(false);
           setEditingBean(null);
+          setBeanCreatePreset(null);
         }}
         onSaved={() => {
           setBeanDialogOpen(false);
           setEditingBean(null);
+          setBeanCreatePreset(null);
           void refreshAll();
         }}
         onDeleted={() => {
           setBeanDialogOpen(false);
           setEditingBean(null);
+          setBeanCreatePreset(null);
           void refreshAll();
         }}
       />
 
       <RandomRecipeDialog
         open={randomOpen}
-        recipes={recipes}
+        recipes={randomPool}
         inStockRecipeIds={beanIndex.inStockRecipeIds}
-        initialMode={kindFilter}
+        initialMode={kindFilter === "xpod" ? "all" : kindFilter}
         initialQuery={query}
         renderBadge={(r) => renderBadges(r, getLocalRecipe(r.recipe_id))}
         onClose={() => setRandomOpen(false)}

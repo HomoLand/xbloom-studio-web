@@ -94,6 +94,7 @@ import {
   STATE_NAMES,
   STATUS_COMMAND,
   WATER_VOLUME_COMMAND,
+  XPOD_DETECTED_COMMAND,
   type MachineInfo,
   type StatusEvent,
 } from "./telemetry.ts";
@@ -180,6 +181,17 @@ export function shouldEnterTerminalPhase(
   return machineState === 0x01;
 }
 
+export type PassiveXpodState = {
+  xid: string;
+  detectedAt: number;
+  sawStarting: boolean;
+  sawActive: boolean;
+  completed: boolean;
+  completedAt: number | null;
+  settled: boolean;
+  dedupeKey: string;
+};
+
 export type SessionSnapshot = {
   phase: SessionPhase;
   deviceId: string | null;
@@ -231,6 +243,8 @@ export type SessionSnapshot = {
   } | null;
   /** Latest 40521 identity dump (serial for Easy-mode cloud read). */
   machineInfo: MachineInfo | null;
+  /** Passive NFC xPod session observed when Web BLE does not own an active brew. */
+  passiveXpod: PassiveXpodState | null;
 };
 
 type Listener = (snap: SessionSnapshot) => void;
@@ -275,6 +289,7 @@ export class WebBleSession {
   /** Set true before sending BLE cancel so racing 0x01/0x24/0x41 never marks completed. */
   private cancelRequested = false;
   private lastCompletedBrew: SessionSnapshot["lastCompletedBrew"] = null;
+  private passiveXpod: PassiveXpodState | null = null;
   private machineInfo: MachineInfo | null = null;
   private machineInfoWaiters: Array<(info: MachineInfo | null) => void> = [];
 
@@ -328,12 +343,28 @@ export class WebBleSession {
           }
         : null,
       machineInfo: this.machineInfo ? { ...this.machineInfo } : null,
+      passiveXpod: this.passiveXpod ? { ...this.passiveXpod } : null,
     };
   }
 
   /** Dismiss the post-brew complete banner. */
   clearLastCompletedBrew(): void {
     this.lastCompletedBrew = null;
+    this.emit();
+  }
+
+  /** Clear passive NFC xPod session state. */
+  clearPassiveXpod(): void {
+    if (!this.passiveXpod) return;
+    this.passiveXpod = null;
+    this.emit();
+  }
+
+  /** Mark a passive NFC xPod session as settled so remounts cannot re-deduct. */
+  markPassiveXpodSettled(dedupeKey: string): void {
+    if (!this.passiveXpod || this.passiveXpod.dedupeKey !== dedupeKey) return;
+    if (this.passiveXpod.settled) return;
+    this.passiveXpod.settled = true;
     this.emit();
   }
 
@@ -586,6 +617,67 @@ export class WebBleSession {
     if (ev.cupWeightG != null) this.cupWeightG = ev.cupWeightG;
     if (ev.scaleG != null) this.scaleG = ev.scaleG;
     if (ev.dispensedWaterMl != null) this.dispensedWaterMl = ev.dispensedWaterMl;
+    // Passive NFC xPod observation only when Web BLE does not explicitly own a brew.
+    // Ownership is tracked by brewMeta (never this.loaded).
+    if (!this.brewMeta) {
+      if (ev.commandCode === XPOD_DETECTED_COMMAND && ev.xpodXid) {
+        const now = Date.now();
+        if (!this.passiveXpod || this.passiveXpod.completed) {
+          this.passiveXpod = {
+            xid: ev.xpodXid,
+            detectedAt: now,
+            sawStarting: false,
+            sawActive: false,
+            completed: false,
+            completedAt: null,
+            settled: false,
+            dedupeKey: `nfc-xpod:ble:${ev.xpodXid}:${now}`,
+          };
+        } else if (!this.passiveXpod.sawActive && this.passiveXpod.xid !== ev.xpodXid) {
+          this.passiveXpod = {
+            xid: ev.xpodXid,
+            detectedAt: now,
+            sawStarting: false,
+            sawActive: false,
+            completed: false,
+            completedAt: null,
+            settled: false,
+            dedupeKey: `nfc-xpod:ble:${ev.xpodXid}:${now}`,
+          };
+        }
+        // Same XID before sawActive keeps dedupeKey; any 40501 during sawActive is ignored.
+      }
+      if (this.passiveXpod && !this.passiveXpod.completed) {
+        const validState =
+          ev.state != null && !ev.isIgnoredState && !isIgnoredMachineState(ev.state);
+        const isPassiveActiveState =
+          validState && (ev.state === 0x10 || ev.state === 0x23 || ev.state === 0x3b);
+        const isPassiveWater =
+          ev.dispensedWaterMl != null && ev.dispensedWaterMl > 0;
+        if (isPassiveActiveState || isPassiveWater) {
+          this.passiveXpod.sawActive = true;
+        } else if (validState && ev.state === 0x22 && !this.passiveXpod.sawActive) {
+          this.passiveXpod.sawStarting = true;
+        } else if (
+          validState &&
+          ev.state === 0x01 &&
+          this.passiveXpod.sawStarting &&
+          !this.passiveXpod.sawActive
+        ) {
+          this.passiveXpod = null;
+        }
+        if (this.passiveXpod && !this.passiveXpod.completed) {
+          const isPassiveTerminal =
+            validState &&
+            (isBrewTerminalState(ev.state) ||
+              (ev.state === 0x01 && this.passiveXpod.sawActive));
+          if (isPassiveTerminal && this.passiveXpod.sawActive && !this.passiveXpod.completed) {
+            this.passiveXpod.completed = true;
+            this.passiveXpod.completedAt = Date.now();
+          }
+        }
+      }
+    }
     if (ev.machineInfo) {
       this.machineInfo = ev.machineInfo;
       if (ev.machineInfo.serialNumber?.trim()) {
@@ -916,6 +1008,8 @@ export class WebBleSession {
       );
     }
     this.cancelRequested = false;
+    // Build/validate frames BEFORE mutating brewMeta so xPod/validation errors leave no stale owner.
+    const frames = buildLoadFrames(coffeeContentToProtocol(content));
     const targetWater =
       Number(content.water_ml) ||
       content.pours.reduce((s, p) => s + Number(p.ml || 0), 0);
@@ -935,32 +1029,40 @@ export class WebBleSession {
         pour_count: content.pours.length,
       });
     }
-    const frames = buildLoadFrames(coffeeContentToProtocol(content));
+    this.passiveXpod = null;
     this.loaded = false;
     this.setPhase("loading");
-    for (const frame of frames) {
-      await this.requireWrite(frame);
-      await sleep(80);
-    }
-    const timeoutMs = opts.timeoutMs ?? 15_000;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (isArmedState(this.machineState)) {
-        this.loaded = true;
-        this.setPhase("armed");
-        return;
+    try {
+      for (const frame of frames) {
+        await this.requireWrite(frame);
+        await sleep(80);
       }
-      await sleep(100);
+      const timeoutMs = opts.timeoutMs ?? 15_000;
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (isArmedState(this.machineState)) {
+          this.loaded = true;
+          this.setPhase("armed");
+          return;
+        }
+        await sleep(100);
+      }
+      // Some firmwares arm without a fresh 0x57 if already observed loading — still
+      // mark loaded if we never saw an error; prefer fail-open to armed only when state known.
+      if (this.machineStateName === "loading") {
+        // keep waiting a bit more was done; fail with clear error
+      }
+      throw new BleGattError(
+        `Load did not reach armed state (last=${this.machineStateName ?? "none"}).`,
+        "load_timeout",
+      );
+    } catch (err) {
+      this.brewMeta = null;
+      this.brewStartedAtMs = null;
+      this.brewActed = false;
+      this.loaded = false;
+      throw err;
     }
-    // Some firmwares arm without a fresh 0x57 if already observed loading — still
-    // mark loaded if we never saw an error; prefer fail-open to armed only when state known.
-    if (this.machineStateName === "loading") {
-      // keep waiting a bit more was done; fail with clear error
-    }
-    throw new BleGattError(
-      `Load did not reach armed state (last=${this.machineStateName ?? "none"}).`,
-      "load_timeout",
-    );
   }
 
   /**
@@ -992,6 +1094,7 @@ export class WebBleSession {
       );
     }
     this.cancelRequested = false;
+    const frames = buildTeaLoadFrames(teaContentToProtocol(content));
     const programmed = (content.pours || []).reduce(
       (s, p) => s + Number(p.ml || 0),
       0,
@@ -1012,25 +1115,33 @@ export class WebBleSession {
         pour_count: content.pours.length,
       });
     }
+    this.passiveXpod = null;
     this.loaded = false;
     this.brewActed = false;
     this.setPhase("loading");
 
-    // Fresh CLI/app session handshake (required — without it tea frames are ignored).
-    await this.requireWrite(buildSessionStart());
-    await sleep(500);
-    await this.requireWrite(buildStatusQuery());
-    await sleep(opts.settleMs ?? 2000);
+    try {
+      // Fresh CLI/app session handshake (required — without it tea frames are ignored).
+      await this.requireWrite(buildSessionStart());
+      await sleep(500);
+      await this.requireWrite(buildStatusQuery());
+      await sleep(opts.settleMs ?? 2000);
 
-    const frames = buildTeaLoadFrames(teaContentToProtocol(content));
-    for (const frame of frames) {
-      await this.requireWrite(frame);
-      // Pace like the Python client (machine needs spacing + notify ACKs).
-      await sleep(400);
+      for (const frame of frames) {
+        await this.requireWrite(frame);
+        // Pace like the Python client (machine needs spacing + notify ACKs).
+        await sleep(400);
+      }
+      // Tea pre-start is not coffee armed 0x1f; mark loaded for startTea.
+      this.loaded = true;
+      this.setPhase("armed");
+    } catch (err) {
+      this.brewMeta = null;
+      this.brewStartedAtMs = null;
+      this.brewActed = false;
+      this.loaded = false;
+      throw err;
     }
-    // Tea pre-start is not coffee armed 0x1f; mark loaded for startTea.
-    this.loaded = true;
-    this.setPhase("armed");
   }
 
   /** Execute previously uploaded tea recipe (CMD 4512). */
@@ -1448,6 +1559,13 @@ export class WebBleSession {
     }
     if (disconnect) disconnectGatt(this.handles);
     this.handles = null;
+    this.brewMeta = null;
+    this.brewStartedAtMs = null;
+    this.brewActed = false;
+    this.loaded = false;
+    if (this.passiveXpod && !this.passiveXpod.completed) {
+      this.passiveXpod = null;
+    }
   }
 }
 

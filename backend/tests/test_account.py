@@ -159,6 +159,39 @@ def test_owned_delete_checks_current_account_before_dispatch(client, monkeypatch
     assert calls[-1]["form"]["tableId"] == 123
 
 
+def test_proxy_preserves_bounded_pagination_without_overriding_identity(client, monkeypatch):
+    monkeypatch.setattr(account, "_ephemeral_account_session", lambda **kwargs: (
+        kwargs["region"], {
+            "token": "private-bearer", "memberId": 42, "languageType": 1,
+            "clientSecretStr": "private-client", "interfaceVersion": 19700101,
+            "pageNumber": 1, "countPerPage": 6,
+        },
+    ))
+    saved = sign_in(client)
+    calls = []
+    def send(**kwargs):
+        calls.append(kwargs)
+        return {"result": "success", "list": []}
+    monkeypatch.setattr(account, "_cloud_request", send)
+    res = client.post("/api/account/request", json={
+        "endpoint": "tuMyRecipeProduct.tuhtml",
+        "form": {**saved["session"], "pageNumber": 2, "countPerPage": 200, "memberId": 999},
+    })
+    assert res.status_code == 200, res.text
+    assert calls[-1]["form"]["pageNumber"] == 2
+    assert calls[-1]["form"]["countPerPage"] == 200
+    assert calls[-1]["form"]["memberId"] == 42
+
+    # Out-of-range or boolean pagination falls back to session defaults
+    res2 = client.post("/api/account/request", json={
+        "endpoint": "tuMyRecipeProduct.tuhtml",
+        "form": {**saved["session"], "pageNumber": True, "countPerPage": 9999},
+    })
+    assert res2.status_code == 200
+    assert calls[-1]["form"]["pageNumber"] == 1
+    assert calls[-1]["form"]["countPerPage"] == 6
+
+
 def test_lan_requires_pairing_and_csrf(monkeypatch, tmp_path):
     monkeypatch.setenv("XBLOOM_STATE_DIR", str(tmp_path))
     with lan_client(monkeypatch, tmp_path) as (client, store, clock, config):

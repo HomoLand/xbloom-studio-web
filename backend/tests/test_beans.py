@@ -99,6 +99,8 @@ def test_crud_normalization_filter_sort_and_partial_patch(client):
         "pack_size_g",
         "weight_baseline_at",
         "notes",
+        "xpod_xid",
+        "xpod_recipe",
         "recipe_count",
         "created_at",
         "updated_at",
@@ -485,3 +487,180 @@ def test_lan_auth_and_csrf(monkeypatch, tmp_path):
         rid, _ = _recipe(api)
         assert _bind(api, rid, bid)["metadata"]["bean_id"] == bid
         assert _sync(api)["beans"][0]["recipe_count"] == 1
+
+
+def _sample_xpod_recipe(**overrides):
+    base = {
+        "name": "Blue Bottle Bella",
+        "dose_g": 15.0,
+        "grind": 60,
+        "water_ml": 225.0,
+        "ratio": 15.0,
+        "table_id": 12345,
+        "region": "international",
+        "pods_xid": "abc123",
+        "pods_name": "Bella Donovan",
+        "note": "Sweet chocolate",
+        "pours": [
+            {
+                "ml": 45.0,
+                "temp_c": 92.0,
+                "pattern": "spiral",
+                "pause_s": 0,
+                "flow_ml_s": 3.0,
+                "rpm": 90,
+                "vibration": "before",
+                "label": "Bloom",
+            },
+            {"ml": 180.0, "temp_c": 92.0},
+        ],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_xpod_xid_normalization_validation_and_uniqueness(client):
+    first = _create(client, "Pod A", xpod_xid="  a1b2c\x00\n ")
+    assert first["xpod_xid"] == "A1B2C"
+    assert first["metadata"]["xpod_xid"] == "A1B2C"
+    assert first["xpod_recipe"] is None
+
+    empty_xid = _create(client, "Pod Empty", xpod_xid="  \x00  ")
+    assert empty_xid["xpod_xid"] is None
+    assert "xpod_xid" not in empty_xid["metadata"]
+
+    # Duplicate on create (case/whitespace/NUL insensitive) -> 409 conflict
+    dup = client.post("/api/beans", json={"name": "Pod Dup", "xpod_xid": " a1b2c\x00"})
+    assert dup.status_code == 409
+    assert dup.json()["detail"]["category"] == "conflict"
+
+    # Duplicate on PATCH another bean -> 409 conflict
+    other = _create(client, "Pod B", xpod_xid="XYZ999")
+    dup_patch = client.patch(
+        f"/api/beans/{other['bean_id']}", json={"xpod_xid": "a1b2c"}
+    )
+    assert dup_patch.status_code == 409
+    assert dup_patch.json()["detail"]["category"] == "conflict"
+
+    # Self-PATCH with same normalized XID succeeds
+    self_patch = client.patch(
+        f"/api/beans/{first['bean_id']}", json={"xpod_xid": " a1b2c "}
+    )
+    assert self_patch.status_code == 200
+    assert self_patch.json()["bean"]["xpod_xid"] == "A1B2C"
+
+    # Invalid / >6 char / internal-NUL / non-ASCII (e.g. ß->SS) XIDs are rejected with 422
+    for bad in ("ABCDEFG", "1234567", "AB-12", "AB 12", "A\x00B", "ß", "咖啡", 12345):
+        res_create = client.post("/api/beans", json={"name": "Bad", "xpod_xid": bad})
+        assert res_create.status_code == 422, f"expected 422 for {bad!r}"
+        res_patch = client.patch(
+            f"/api/beans/{other['bean_id']}", json={"xpod_xid": bad}
+        )
+        assert res_patch.status_code == 422, f"expected 422 for {bad!r}"
+
+    # Explicit null removes key from metadata_json instead of leaving JSON null
+    cleared = client.patch(f"/api/beans/{first['bean_id']}", json={"xpod_xid": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["bean"]["xpod_xid"] is None
+    assert "xpod_xid" not in cleared.json()["bean"]["metadata"]
+
+    # After clearing, another bean can claim A1B2C
+    reassigned = client.patch(
+        f"/api/beans/{other['bean_id']}", json={"xpod_xid": "A1B2C"}
+    )
+    assert reassigned.status_code == 200
+    assert reassigned.json()["bean"]["xpod_xid"] == "A1B2C"
+
+
+def test_xpod_recipe_validation_null_removal_and_stale_clear_on_xid_change(client):
+    recipe = _sample_xpod_recipe(pods_xid="  abc123\x00 ")
+    bean = _create(client, "Pod R", xpod_xid="ABC123", xpod_recipe=recipe)
+    bid = bean["bean_id"]
+    path = f"/api/beans/{bid}"
+    assert bean["xpod_recipe"]["name"] == "Blue Bottle Bella"
+    assert bean["xpod_recipe"]["pours"][0]["pause_s"] == 0
+    assert bean["xpod_recipe"]["pours"][1]["pattern"] == "spiral"
+    assert bean["xpod_recipe"]["pours"][1]["pause_s"] == 0
+
+    # Extra fields rejected (StrictRequestModel)
+    bad_extra = _sample_xpod_recipe(unknown_field=True)
+    assert client.patch(path, json={"xpod_recipe": bad_extra}).status_code == 422
+    bad_pour = _sample_xpod_recipe(pours=[{"ml": 0, "temp_c": 90}])
+    assert client.patch(path, json={"xpod_recipe": bad_pour}).status_code == 422
+    bad_region = _sample_xpod_recipe(region="mars")
+    assert client.patch(path, json={"xpod_recipe": bad_region}).status_code == 422
+    too_many_pours = _sample_xpod_recipe(pours=[{"ml": 20, "temp_c": 90}] * 13)
+    assert client.patch(path, json={"xpod_recipe": too_many_pours}).status_code == 422
+    bad_pour_extra = _sample_xpod_recipe(pours=[{"ml": 20, "temp_c": 90, "foo": 1}])
+    assert client.patch(path, json={"xpod_recipe": bad_pour_extra}).status_code == 422
+
+    # Same normalized XID preserves recipe
+    same = client.patch(path, json={"xpod_xid": "abc123"}).json()["bean"]
+    assert same["xpod_recipe"] is not None
+
+    # Clearing xpod_xid to null preserves recipe
+    nulled = client.patch(path, json={"xpod_xid": None}).json()["bean"]
+    assert nulled["xpod_xid"] is None and nulled["xpod_recipe"] is not None
+
+    # Re-binding to a DIFFERENT non-null XID clears stale recipe whose pods_xid differs
+    changed = client.patch(path, json={"xpod_xid": "DEF456"}).json()["bean"]
+    assert changed["xpod_xid"] == "DEF456"
+    assert changed["xpod_recipe"] is None
+    assert "xpod_recipe" not in changed["metadata"]
+
+    # Recipe with empty/missing pods_xid is preserved when xpod_xid changes
+    manual_recipe = _sample_xpod_recipe(pods_xid="")
+    client.patch(path, json={"xpod_recipe": manual_recipe}).raise_for_status()
+    kept = client.patch(path, json={"xpod_xid": "GHI789"}).json()["bean"]
+    assert kept["xpod_xid"] == "GHI789" and kept["xpod_recipe"] is not None
+
+    # Explicit xpod_recipe supplied alongside changed xpod_xid wins (not cleared)
+    override_recipe = _sample_xpod_recipe(name="Override", pods_xid="OLD111")
+    overridden = client.patch(
+        path, json={"xpod_xid": "JKL012", "xpod_recipe": override_recipe}
+    ).json()["bean"]
+    assert overridden["xpod_recipe"]["name"] == "Override"
+
+    # Explicit null removes xpod_recipe cleanly
+    removed = client.patch(path, json={"xpod_recipe": None}).json()["bean"]
+    assert removed["xpod_recipe"] is None
+    assert "xpod_recipe" not in removed["metadata"]
+
+
+def test_consume_expected_xpod_xid_guard(client):
+    bean = _create(client, "Pod C", weight_g=48, xpod_xid="AB12CD")
+    path = f"/api/beans/{bean['bean_id']}/consume"
+
+    mismatch = client.post(
+        path, json={"grams": 16, "expected_xpod_xid": "WRONG1"}
+    )
+    assert mismatch.status_code == 409
+    assert mismatch.json()["detail"]["category"] == "conflict"
+    assert _inventory(client)["Pod C"]["remaining_g"] == 48
+
+    # Normalized match succeeds (trailing NUL + whitespace stripped)
+    matched = client.post(
+        path,
+        json={"grams": 16, "expected_xpod_xid": " ab12cd\x00 ", "dedupe_key": "nfc:1"},
+    )
+    assert matched.status_code == 200
+    assert matched.json()["deducted_g"] == 16
+    assert matched.json()["bean"]["remaining_g"] == 32
+
+    # Blank or invalid expected_xpod_xid fails Pydantic validation (never silently bypasses guard)
+    for bad_expected in ("", "  \x00 ", "A\x00B", "X" * 7, "X" * 17):
+        assert (
+            client.post(
+                path, json={"grams": 16, "expected_xpod_xid": bad_expected}
+            ).status_code
+            == 422
+        )
+
+    # Bean without xpod_xid rejects non-empty expected_xpod_xid
+    plain = _create(client, "Plain", weight_g=100)
+    plain_mismatch = client.post(
+        f"/api/beans/{plain['bean_id']}/consume",
+        json={"grams": 15, "expected_xpod_xid": "AB12CD"},
+    )
+    assert plain_mismatch.status_code == 409
+    assert plain_mismatch.json()["detail"]["category"] == "conflict"

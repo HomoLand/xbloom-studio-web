@@ -405,8 +405,100 @@ PY
   info "SQLite backups copied to host backup directory."
 }
 
+resolve_upgrade_resolv_conf() {
+  local ct_state="$1"
+  local out_file="$2"
+  local prev_file="${RUN_BACKUP_DIR}/resolv.conf.prev"
+
+  # Priority 3 candidate: capture live /etc/resolv.conf while CT is still running.
+  rm -f -- "${prev_file}"
+  if [[ -z "${NAMESERVER}" && "${ct_state}" == "running" ]]; then
+    pct exec "${CTID}" -- cat /etc/resolv.conf >"${prev_file}" 2>/dev/null || rm -f -- "${prev_file}"
+  fi
+
+  local source_label
+  source_label="$(python3 - "${NAMESERVER}" "${CT_CONF}" "${prev_file}" "${out_file}" <<'PY'
+import pathlib
+import re
+import sys
+
+explicit_ns, ct_conf_path, prev_path, out_path = sys.argv[1:5]
+
+
+def has_nameserver(text: str) -> bool:
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "nameserver" and not parts[1].startswith("#"):
+            return True
+    return False
+
+
+# Priority 1: explicit --nameserver flag (whitespace/comma separated; preserves IPv6).
+if explicit_ns.strip():
+    addrs = [tok for tok in re.split(r"[\s,]+", explicit_ns.strip()) if tok]
+    if addrs:
+        content = "\n".join(f"nameserver {addr}" for addr in addrs) + "\n"
+        if has_nameserver(content):
+            pathlib.Path(out_path).write_text(content, encoding="utf-8")
+            print("--nameserver flag")
+            raise SystemExit(0)
+
+# Priority 2: active (non-snapshot) nameserver:/searchdomain: from CT_CONF.
+# Split on FIRST ':' only so IPv6 nameserver addresses are preserved intact.
+conf_file = pathlib.Path(ct_conf_path)
+if conf_file.is_file():
+    ns_addrs = []
+    search_domains = []
+    for raw in conf_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("["):
+            break
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, val = stripped.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if not val:
+            continue
+        if key == "nameserver":
+            ns_addrs.extend(tok for tok in re.split(r"[\s,]+", val) if tok)
+        elif key == "searchdomain":
+            search_domains.extend(tok for tok in re.split(r"[\s,]+", val) if tok)
+    if ns_addrs:
+        lines = [f"nameserver {addr}" for addr in ns_addrs]
+        if search_domains:
+            lines.append("search " + " ".join(search_domains))
+        content = "\n".join(lines) + "\n"
+        if has_nameserver(content):
+            pathlib.Path(out_path).write_text(content, encoding="utf-8")
+            print(f"{ct_conf_path}")
+            raise SystemExit(0)
+
+# Priority 3: live /etc/resolv.conf captured from the running CT.
+prev_file = pathlib.Path(prev_path)
+if prev_file.is_file():
+    prev_text = prev_file.read_text(encoding="utf-8", errors="ignore")
+    if has_nameserver(prev_text):
+        pathlib.Path(out_path).write_text(
+            prev_text if prev_text.endswith("\n") else prev_text + "\n",
+            encoding="utf-8",
+        )
+        print("running CT /etc/resolv.conf")
+        raise SystemExit(0)
+
+raise SystemExit(1)
+PY
+)" || fail "no valid DNS nameserver found from --nameserver, ${CT_CONF}, or running CT /etc/resolv.conf; aborting before stopping CT. Re-run with --nameserver <ip>."
+
+  info "Resolved DNS config for upgraded rootfs from ${source_label} -> ${out_file}"
+}
+
 extract_oci_layer_to_volume() {
   local tar_file="$1"
+  local resolv_src="$2"
   local new_vol_name="vm-${CTID}-rootfs-${TIMESTAMP}"
   local vol_id="${STORAGE}:${new_vol_name}"
 
@@ -460,6 +552,22 @@ PY
   ${decompress_cmd} "${WORK_DIR}/${layer_rel}" \
     | lxc-usernsexec -m "b:0:${ID_MAP_BASE}:${ID_MAP_COUNT}" -- \
       tar --numeric-owner --exclude='./dev/*' -C "${MOUNT_DIR}" -xf -
+
+  [[ -f "${resolv_src}" ]] || fail "resolved resolv.conf missing at ${resolv_src}"
+  if [[ -L "${MOUNT_DIR}/etc" || ! -d "${MOUNT_DIR}/etc" ]]; then
+    fail "extracted rootfs ${MOUNT_DIR}/etc is missing or is a symlink; refusing to write resolv.conf"
+  fi
+  local mount_real etc_real tmp_resolv
+  mount_real="$(realpath -e -- "${MOUNT_DIR}")"
+  etc_real="$(realpath -e -- "${MOUNT_DIR}/etc")"
+  [[ "${etc_real}" == "${mount_real}/etc" ]] || fail "extracted rootfs etc escapes mount (${etc_real})"
+  tmp_resolv="${MOUNT_DIR}/etc/.resolv.conf.tmp.$$"
+  rm -f -- "${tmp_resolv}"
+  cat -- "${resolv_src}" >"${tmp_resolv}"
+  chown "${ID_MAP_BASE}:${ID_MAP_BASE}" "${tmp_resolv}"
+  chmod 0644 "${tmp_resolv}"
+  mv -fT -- "${tmp_resolv}" "${MOUNT_DIR}/etc/resolv.conf"
+  info "Installed /etc/resolv.conf into extracted rootfs (0644, ${ID_MAP_BASE}:${ID_MAP_BASE})."
 
   sync
   umount "${MOUNT_DIR}"
@@ -583,14 +691,14 @@ while time.monotonic() < deadline:
         with urllib.request.urlopen(health_url, timeout=3.0) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             if resp.status == 200 and body == {"status": "ok"}:
-                print(f"[OK 1/3] Web health: {health_url} -> {body}")
+                print(f"[OK 1/4] Web health: {health_url} -> {body}")
                 break
             last_err = f"status={resp.status} body={body}"
     except (urllib.error.URLError, OSError, ValueError) as exc:
         last_err = str(exc)
     time.sleep(0.5)
 else:
-    raise SystemExit(f"[FAIL 1/3] Web health check failed for {health_url}: {last_err}")
+    raise SystemExit(f"[FAIL 1/4] Web health check failed for {health_url}: {last_err}")
 
 # (b) Bridge RPC status
 sys.path.insert(0, "/opt/xbloom-studio/current/backend")
@@ -600,12 +708,12 @@ deadline = time.monotonic() + timeout_s
 while time.monotonic() < deadline:
     st = bridge_client.status()
     if isinstance(st, dict) and st.get("running") is True and st.get("available") is True:
-        print(f"[OK 2/3] Bridge RPC: running={st['running']} available={st['available']} phase={st.get('phase')!r}")
+        print(f"[OK 2/4] Bridge RPC: running={st['running']} available={st['available']} phase={st.get('phase')!r}")
         break
     last_err = json.dumps(st, ensure_ascii=False)
     time.sleep(0.5)
 else:
-    raise SystemExit(f"[FAIL 2/3] Bridge RPC status check failed: {last_err}")
+    raise SystemExit(f"[FAIL 2/4] Bridge RPC status check failed: {last_err}")
 
 # (c) Non-destructive BLE / D-Bus org.bluez access as app UID over /mnt/host-dbus
 dbus_addr = os.environ.get("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/mnt/host-dbus/system_bus_socket")
@@ -640,12 +748,31 @@ async def check_bluez_dbus() -> None:
         ]
         if not adapters:
             raise RuntimeError("org.bluez reachable but no Bluetooth adapter (org.bluez.Adapter1) found")
-        print(f"[OK 3/3] D-Bus org.bluez access OK as uid={uid} (addr={dbus_addr}, adapters={adapters})")
+        print(f"[OK 3/4] D-Bus org.bluez access OK as uid={uid} (addr={dbus_addr}, adapters={adapters})")
     finally:
         bus.disconnect()
 
 
 asyncio.run(check_bluez_dbus())
+
+# (d) DNS resolver configuration readable as app UID
+resolv_path = Path("/etc/resolv.conf")
+try:
+    resolv_text = resolv_path.read_text(encoding="utf-8")
+except OSError as exc:
+    raise SystemExit(f"[FAIL 4/4] Cannot read {resolv_path} as uid={uid}: {exc}")
+nameservers = [
+    parts[1]
+    for raw in resolv_text.splitlines()
+    if (line := raw.strip())
+    and not line.startswith("#")
+    and len(parts := line.split()) >= 2
+    and parts[0] == "nameserver"
+    and not parts[1].startswith("#")
+]
+if not nameservers:
+    raise SystemExit(f"[FAIL 4/4] {resolv_path} contains no non-comment nameserver entries")
+print(f"[OK 4/4] DNS resolv.conf readable as uid={uid} (nameservers={nameservers})")
 PY
 }
 
@@ -695,8 +822,8 @@ do_upgrade() {
     info "  3. Re-check running is True and available is True and idle is True"
     info "  4. Run non-force guarded python -m xbloom_ble.bridge stop"
     info "  5. Backup state.db (xbloom-state backup) and web/web_auth.sqlite3 (SQLite backup API)"
-    info "  6. Stop CT, back up ${CT_CONF}, extract ${TAR_PATH} via lxc-usernsexec -m b:0:${ID_MAP_BASE}:${ID_MAP_COUNT}, swap rootfs LV only"
-    info "  7. Start CT and run 3-way verification (web /api/health, bridge RPC, D-Bus org.bluez as uid=${APP_UID})"
+    info "  6. Stop CT, back up ${CT_CONF}, extract ${TAR_PATH} via lxc-usernsexec -m b:0:${ID_MAP_BASE}:${ID_MAP_COUNT} (writing resolved /etc/resolv.conf), swap rootfs LV only"
+    info "  7. Start CT and run post-deploy verification (web /api/health, bridge RPC, D-Bus org.bluez, /etc/resolv.conf as uid=${APP_UID})"
     return 0
   fi
 
@@ -707,7 +834,9 @@ do_upgrade() {
   mkdir -p "${RUN_BACKUP_DIR}"
   local was_running=0
   local pid1="" ct_state
+  local resolv_file="${RUN_BACKUP_DIR}/resolv.conf.resolved"
   ct_state="$(ct_state_checked)"
+  resolve_upgrade_resolv_conf "${ct_state}" "${resolv_file}"
   if [[ "${ct_state}" == "running" ]]; then
     was_running=1
     pid1="$(detect_pid1_kind)"
@@ -735,7 +864,7 @@ do_upgrade() {
   fi
 
   EXTRACTED_VOL_ID=""
-  extract_oci_layer_to_volume "${TAR_PATH}"
+  extract_oci_layer_to_volume "${TAR_PATH}" "${resolv_file}"
   swap_rootfs_conf "${EXTRACTED_VOL_ID}"
 
   info "Starting CT ${CTID}..."

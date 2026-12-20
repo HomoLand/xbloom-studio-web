@@ -299,6 +299,18 @@ async def bridge_events_endpoint(
         _raise_bridge_http(exc)
 
 
+@router.get("/live-events")
+async def bridge_live_events_endpoint(
+    since: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    """Poll live bridge events without a workflow_id filter. Observation only."""
+
+    try:
+        return _public(await _to_thread(bc.live_events, since=int(since)))
+    except BridgeError as exc:
+        _raise_bridge_http(exc)
+
+
 # ---------------------------------------------------------------------------
 # Debug connect / disconnect
 # ---------------------------------------------------------------------------

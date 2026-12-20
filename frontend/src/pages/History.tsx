@@ -41,6 +41,7 @@ import {
 import {
   findLocalRecipeForRebrew,
   toLatestRevision,
+  toRecipeRecord,
 } from "../lib/localRecipes";
 import { downloadText } from "../lib/recipeIo";
 import { cloudErrorMessage, fetchCloudBrewRecords } from "../lib/xbloomCloud";
@@ -160,11 +161,13 @@ export default function History() {
       return;
     }
     const rev = toLatestRevision(entry);
+    const rec = toRecipeRecord(entry);
     setBrewTarget({
       recipeRevisionId: rev.revision_id,
       content: entry.content,
       revision: rev,
       recipeName: entry.name,
+      metadata: rec.metadata,
     });
   };
 

@@ -12,7 +12,15 @@ import {
   isPackTrackedBean,
   recipeBeanId,
 } from "./beanDomain.ts";
-import { defaultCoffeeRecipe, defaultTeaRecipe } from "./recipeDomain.ts";
+import {
+  defaultCoffeeRecipe,
+  defaultTeaRecipe,
+  isNonExecutableXpodRecipe,
+  isXpodRecipeContent,
+} from "./recipeDomain.ts";
+import { coffeeContentToProtocol } from "../ble/coffeeRecipe.ts";
+import { importCloudSyncTargets, normaliseCloudRecipe } from "./cloudCatalog.ts";
+import { toRecipeRecord } from "./localRecipes.ts";
 
 function makeBean(
   bean_id: string,
@@ -249,4 +257,133 @@ test("formatPackNumber strips trailing .0 and keeps 1 decimal when fractional", 
   assert.equal(formatPackNumber(1.34), "1.3");
   assert.equal(formatPackNumber(1.36), "1.4");
   assert.equal(formatPackNumber(-0.01), "0");
+});
+
+test("isXpodRecipeContent, isNonExecutableXpodRecipe and coffeeContentToProtocol guard xPod execution", () => {
+  const omni = defaultCoffeeRecipe();
+  assert.equal(isXpodRecipeContent(omni), false);
+  assert.equal(isNonExecutableXpodRecipe(omni, {}), false);
+
+  const xpod = { ...omni, dripper: " xPod Capsule " };
+  assert.equal(isXpodRecipeContent(xpod), true);
+  assert.equal(isNonExecutableXpodRecipe(xpod), true);
+  assert.equal(isXpodRecipeContent(defaultTeaRecipe()), false);
+
+  assert.equal(isNonExecutableXpodRecipe(omni, { executable: false }), true);
+  assert.equal(isNonExecutableXpodRecipe(omni, { cloud_origin: "product" }), true);
+  assert.equal(isNonExecutableXpodRecipe(omni, { xpod_xid: "AB12" }), true);
+  assert.equal(
+    isNonExecutableXpodRecipe(omni, { catalog_envelope: { xpod: { id: 1 } } }),
+    true,
+  );
+  assert.equal(
+    isNonExecutableXpodRecipe(omni, { catalog_envelope: { executable: false } }),
+    true,
+  );
+
+  assert.throws(
+    () => coffeeContentToProtocol(xpod),
+    /xPod recipes cannot be loaded over Omni BLE/i,
+  );
+});
+
+test("cloudCatalog preserves zero pause_s/temp_c, note, and podsXid/podsName without polluting cloud_sync", () => {
+  const norm = normaliseCloudRecipe({
+    tableId: 777,
+    cupType: 1,
+    theName: "Zero Pause Pod",
+    dose: 15,
+    grinderSize: 0,
+    describe: "Floral & clean",
+    pourList: [
+      {
+        volume: 50,
+        temperature: 0,
+        pausing: 0,
+        pattern: 1,
+        flowRate: 30,
+      },
+      {
+        volume: 170,
+        temperature: 92,
+        pausing: 0,
+        pattern: 2,
+        flowRate: 32,
+      },
+    ],
+  });
+  assert.equal(norm.content.kind, "hot");
+  if (norm.content.kind !== "tea") {
+    assert.equal(norm.content.dripper, "xPod");
+    assert.equal(norm.content.note, "Floral & clean");
+    assert.equal(norm.content.pours[0]?.temp_c, 0);
+    assert.equal(norm.content.pours[0]?.pause_s, 0);
+    assert.equal(norm.content.pours[1]?.pause_s, 0);
+  }
+
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const store = new Map<string, string>();
+  (globalThis as { localStorage?: Storage }).localStorage = {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(k: string) {
+      return store.get(k) ?? null;
+    },
+    key(i: number) {
+      return [...store.keys()][i] ?? null;
+    },
+    removeItem(k: string) {
+      store.delete(k);
+    },
+    setItem(k: string, v: string) {
+      store.set(k, v);
+    },
+  };
+  try {
+    const imported = importCloudSyncTargets(
+      [
+        {
+          target: "product",
+          endpoint: "/product",
+          payload: [
+            {
+              tableId: 888,
+              cupType: 1,
+              theName: "Official Pod",
+              dose: 15,
+              grinderSize: 0,
+              podsXid: "ab12",
+              podsName: "Ethiopia Pod",
+              note: "Jasmine",
+              pourList: [{ volume: 220, temperature: 93, pausing: 0, pattern: 2 }],
+            },
+          ],
+        },
+      ],
+      "china",
+    );
+    assert.equal(imported.entries.length, 1);
+    const entry = imported.entries[0]!;
+    assert.equal(entry.xpod_xid, "ab12");
+    assert.equal(entry.xpod_name, "Ethiopia Pod");
+
+    const rec = toRecipeRecord(entry);
+    assert.equal(rec.metadata?.cloud_sync, undefined);
+    assert.equal(rec.metadata?.cloud_origin, "product");
+    assert.equal(rec.metadata?.source_table_id, 888);
+    assert.equal(rec.metadata?.source_region, "china");
+    assert.equal(rec.metadata?.xpod_xid, "ab12");
+    assert.equal(rec.metadata?.xpod_name, "Ethiopia Pod");
+    assert.equal(rec.metadata?.executable, false);
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+    }
+  }
 });

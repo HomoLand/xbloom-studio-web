@@ -5,10 +5,13 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { crc16Kermit } from "./framing.ts";
 import {
+  decodeXpodXidPayload,
   notificationFrameIsValid,
   NotificationFrameStream,
   parseNotification,
+  XPOD_DETECTED_COMMAND,
 } from "./telemetry.ts";
 
 /** Built with Python crc16_kermit + STATUS_COMMAND 8023. */
@@ -92,6 +95,73 @@ describe("parseNotification scale/water", () => {
     assert.equal(ev.machineInfo?.serialNumber, "SN12345678901");
     assert.equal(ev.machineInfo?.model, "J15");
     assert.equal(ev.machineInfo?.firmware, "V12.0D.500");
+  });
+});
+
+describe("parseNotification xPod 40501", () => {
+  function build40501Frame(payload: Uint8Array): Uint8Array {
+    const total = 9 + 1 + payload.length + 2;
+    const frame = new Uint8Array(total);
+    frame[0] = 0x58;
+    frame[1] = 0x02;
+    frame[2] = 0x07;
+    frame[3] = XPOD_DETECTED_COMMAND & 0xff;
+    frame[4] = (XPOD_DETECTED_COMMAND >> 8) & 0xff;
+    frame[5] = total & 0xff;
+    frame[6] = (total >> 8) & 0xff;
+    frame[7] = (total >> 16) & 0xff;
+    frame[8] = (total >> 24) & 0xff;
+    frame[9] = 0xc1;
+    frame.set(payload, 10);
+    const crc = crc16Kermit(frame.subarray(0, total - 2));
+    frame[total - 2] = crc & 0xff;
+    frame[total - 1] = (crc >> 8) & 0xff;
+    return frame;
+  }
+
+  it("decodes valid 6-byte ASCII XID (lower/padded NUL/spaces) to uppercase", () => {
+    const ev1 = parseNotification(
+      build40501Frame(new Uint8Array([0x61, 0x62, 0x31, 0x32, 0x00, 0x00, 0x99])),
+    )!;
+    assert.equal(ev1.commandCode, XPOD_DETECTED_COMMAND);
+    assert.equal(ev1.stateName, "xpod_detected");
+    assert.equal(ev1.xpodXid, "AB12");
+    assert.equal(ev1.isTerminal, false);
+
+    const ev2 = parseNotification(
+      build40501Frame(new Uint8Array([0x78, 0x79, 0x7a, 0x20, 0x20, 0x20])),
+    )!;
+    assert.equal(ev2.xpodXid, "XYZ");
+
+    const ev3 = parseNotification(
+      build40501Frame(new Uint8Array([0x31, 0x32, 0x33, 0x61, 0x62, 0x63])),
+    )!;
+    assert.equal(ev3.xpodXid, "123ABC");
+  });
+
+  it("returns null xpodXid for short, blank, non-ASCII, or invalid payloads", () => {
+    assert.equal(
+      parseNotification(build40501Frame(new Uint8Array([0x41, 0x42, 0x43])))!.xpodXid,
+      null,
+    );
+    assert.equal(
+      parseNotification(build40501Frame(new Uint8Array([0x20, 0x20, 0x00, 0x00, 0x00, 0x00])))!
+        .xpodXid,
+      null,
+    );
+    assert.equal(
+      parseNotification(build40501Frame(new Uint8Array([0x41, 0x2d, 0x42, 0x00, 0x00, 0x00])))!
+        .xpodXid,
+      null,
+    );
+    assert.equal(
+      decodeXpodXidPayload(new Uint8Array([0x41, 0x00, 0x42, 0x00, 0x00, 0x00])),
+      null,
+    );
+    assert.equal(
+      decodeXpodXidPayload(new Uint8Array([0xc3, 0xa9, 0x41, 0x00, 0x00, 0x00])),
+      null,
+    );
   });
 });
 

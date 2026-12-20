@@ -3,6 +3,7 @@
  */
 
 import type { CoffeePour, CoffeeRecipeContent, TempValue } from "../api";
+import { isXpodRecipeContent } from "../lib/recipeDomain.ts";
 import type { ProtocolPour, ProtocolRecipe } from "./load.ts";
 
 const ROOM_TEMPERATURE_C = 20;
@@ -33,6 +34,11 @@ function pourToProtocol(p: CoffeePour): ProtocolPour {
 
 /** Build the protocol mapping consumed by buildLoadFrames. */
 export function coffeeContentToProtocol(content: CoffeeRecipeContent): ProtocolRecipe {
+  if (isXpodRecipeContent(content)) {
+    throw new Error(
+      "xPod recipes cannot be loaded over Omni BLE; tap the xPod on Studio's NFC reader.",
+    );
+  }
   if (!content.pours?.length) {
     throw new Error("coffee recipe requires at least one pour");
   }

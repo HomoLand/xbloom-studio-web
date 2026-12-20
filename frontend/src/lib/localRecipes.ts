@@ -17,6 +17,7 @@ import {
   applyCoffeeGrinderRpm,
   defaultCoffeeRecipe,
   isCoffeeContent,
+  isXpodRecipeContent,
   recipeDisplayName,
 } from "./recipeDomain.ts";
 
@@ -54,6 +55,10 @@ export type LocalRecipeEntry = {
   share_link?: string | null;
   /** Display name of the sharer when imported from H5 / shared list. */
   share_author?: string | null;
+  /** Cloud xPod identifier (podsXid / pods_xid) when present. */
+  xpod_xid?: string | null;
+  /** Cloud xPod display name (podsName / pods_name) when present. */
+  xpod_name?: string | null;
 };
 
 function nowIso(): string {
@@ -432,6 +437,28 @@ export function toRecipeRecord(entry: LocalRecipeEntry): RecipeRecord {
           ...(entry.share_link ? { share_link: entry.share_link } : {}),
         }
       : undefined;
+  const metadata: Record<string, unknown> = {};
+  if (cloudSync) metadata.cloud_sync = cloudSync;
+  if (entry.origin) metadata.cloud_origin = entry.origin;
+  if (entry.table_id != null) metadata.source_table_id = entry.table_id;
+  if (entry.region) metadata.source_region = entry.region;
+  const xpodXid =
+    typeof entry.xpod_xid === "string" && entry.xpod_xid.trim()
+      ? entry.xpod_xid.trim()
+      : null;
+  const xpodName =
+    typeof entry.xpod_name === "string" && entry.xpod_name.trim()
+      ? entry.xpod_name.trim()
+      : null;
+  if (xpodXid) metadata.xpod_xid = xpodXid;
+  if (xpodName) metadata.xpod_name = xpodName;
+  if (
+    isXpodRecipeContent(entry.content) ||
+    entry.origin === "product" ||
+    Boolean(xpodXid)
+  ) {
+    metadata.executable = false;
+  }
   return {
     recipe_id: entry.recipe_id,
     name: entry.name,
@@ -439,7 +466,7 @@ export function toRecipeRecord(entry: LocalRecipeEntry): RecipeRecord {
     source: entry.source,
     created_at: entry.created_at,
     updated_at: entry.updated_at,
-    ...(cloudSync ? { metadata: { cloud_sync: cloudSync } } : {}),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
     latest_revision: rev,
   };
 }
@@ -475,6 +502,8 @@ export function saveUserRecipe(
     origin?: string;
     shareLink?: string | null;
     shareAuthor?: string | null;
+    xpodXid?: string | null;
+    xpodName?: string | null;
   },
 ): LocalRecipeEntry {
   const name = recipeDisplayName(content);
@@ -517,6 +546,14 @@ export function saveUserRecipe(
       opts?.shareAuthor !== undefined
         ? opts.shareAuthor
         : (prev?.share_author ?? null),
+    xpod_xid:
+      opts?.xpodXid !== undefined
+        ? opts.xpodXid
+        : (prev?.xpod_xid ?? null),
+    xpod_name:
+      opts?.xpodName !== undefined
+        ? opts.xpodName
+        : (prev?.xpod_name ?? null),
   };
   if (existingIdx >= 0) users[existingIdx] = entry;
   else users.unshift(entry);

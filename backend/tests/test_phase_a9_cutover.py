@@ -133,6 +133,7 @@ def test_device_routes_register_explicit_endpoints_not_generic_call():
     assert ("GET", "/api/device/probe") in routes
     assert ("GET", "/api/device/bridge") in routes
     assert ("GET", "/api/device/events") in routes
+    assert ("GET", "/api/device/live-events") in routes
 
     device_tree = _parse(BACKEND_DIR / "routes" / "device.py")
     # Sync bridge work must be offloaded.
@@ -842,3 +843,57 @@ def test_mcp_probe_uses_adapter(monkeypatch):
     assert out["command"] == "probe"
     assert "serial_number" not in out
     assert "token" not in out
+
+
+def test_live_events_offline_and_online_without_ensure(monkeypatch):
+    import bridge_client as bc
+
+    assert "live_events" in bc.__all__
+    ensure = MagicMock(side_effect=AssertionError("live_events must not ensure"))
+    monkeypatch.setattr(bc.client, "ensure_daemon", ensure)
+    monkeypatch.setattr(bc, "is_running", lambda: False)
+    offline = bc.live_events(since=7)
+    assert offline == {
+        "running": False,
+        "events": [],
+        "next_since": 7,
+        "source": "live",
+    }
+    ensure.assert_not_called()
+
+    monkeypatch.setattr(bc, "is_running", lambda: True)
+    mock_events = MagicMock(
+        return_value={"events": [{"seq": 8, "report": 40501}], "next_since": 9}
+    )
+    monkeypatch.setattr(bc.client, "events", mock_events)
+    online = bc.live_events(since=7)
+    mock_events.assert_called_once_with(since=7, workflow_id=None)
+    assert online["next_since"] == 9
+    ensure.assert_not_called()
+
+
+def test_http_live_events_sanitizes_and_defaults_since(client, monkeypatch):
+    import bridge_client as bc
+
+    mock_live = MagicMock(
+        return_value={
+            "events": [{"seq": 1, "report": 40501, "token": "secret"}],
+            "next_since": 2,
+            "serial_number": "S123",
+        }
+    )
+    monkeypatch.setattr(bc, "live_events", mock_live)
+
+    res = client.get("/api/device/live-events")
+    assert res.status_code == 200
+    body = res.json()
+    mock_live.assert_called_once_with(since=0)
+    assert "serial_number" not in body
+    assert "token" not in body["events"][0]
+    assert body["events"][0]["report"] == 40501
+
+    res2 = client.get("/api/device/live-events?since=42")
+    assert res2.status_code == 200
+    assert mock_live.call_args.kwargs == {"since": 42}
+
+    assert client.get("/api/device/live-events?since=-1").status_code == 422

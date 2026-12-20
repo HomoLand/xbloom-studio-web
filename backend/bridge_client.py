@@ -28,6 +28,7 @@ __all__ = [
     "public_response",
     "status",
     "events",
+    "live_events",
     "probe",
     "connect",
     "disconnect",
@@ -119,6 +120,19 @@ def events(*, since: int = 0, workflow_id: str) -> dict[str, Any]:
     if not is_running():
         return {"running": False, "events": [], "next_since": int(since)}
     return client.events(since=int(since), workflow_id=wid)
+
+
+def live_events(*, since: int = 0) -> dict[str, Any]:
+    """Poll live bridge events across workflows. Never ensures daemon or BLE."""
+
+    if not is_running():
+        return {
+            "running": False,
+            "events": [],
+            "next_since": int(since),
+            "source": "live",
+        }
+    return client.events(since=int(since), workflow_id=None)
 
 
 def probe(

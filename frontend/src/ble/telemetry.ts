@@ -57,9 +57,13 @@ export const WATER_VOLUME_COMMAND = 40523;
 export const CUP_WEIGHT_COMMAND = 20501;
 export const SCALE_WEIGHT_COMMAND = 10507;
 export const STATUS_COMMAND = 8023;
+/** Passive xPod NFC capsule detection report (6-byte ASCII XID prefix). */
+export const XPOD_DETECTED_COMMAND = 40501;
 /** Studio identity/settings dump (serial, firmware, units). */
 export const MACHINE_INFO_COMMAND = 40521;
 export const STATE_MARKER = 0xc1;
+
+const XPOD_WIRE_XID_RE = /^[A-Z0-9]{1,6}$/;
 
 export type MachineInfo = {
   serialNumber: string;
@@ -135,7 +139,25 @@ export type StatusEvent = {
   /** True for heartbeat-like status bytes that should not drive UI phase. */
   isIgnoredState?: boolean;
   machineInfo?: MachineInfo | null;
+  /** Decoded wire XID from report 40501 (1-6 upper ASCII alphanumeric chars). */
+  xpodXid?: string | null;
 };
+
+/**
+ * Decode fixed-width report 40501 payload[0..6) ASCII XID.
+ * Strips trailing NULs and whitespace, trims and uppercases; rejects invalid chars/empty.
+ */
+export function decodeXpodXidPayload(payload: Uint8Array): string | null {
+  if (payload.length < 6) return null;
+  let raw = "";
+  for (let i = 0; i < 6; i++) {
+    const b = payload[i]!;
+    if (b > 0x7f) return null;
+    raw += String.fromCharCode(b);
+  }
+  const normalized = raw.replace(/[\0\s]+$/g, "").trim().toUpperCase();
+  return XPOD_WIRE_XID_RE.test(normalized) ? normalized : null;
+}
 
 /**
  * Decode fixed-width Studio/J15 report 40521 (MachineInfoBleModel).
@@ -371,6 +393,24 @@ export function parseNotification(
         isTerminal: TERMINAL_STATES.has(state),
       };
     }
+  }
+
+  if (commandCode === XPOD_DETECTED_COMMAND) {
+    const marker = markerIdx(frame);
+    const payload =
+      marker >= 0 ? frame.subarray(marker + 1, frame.length - 2) : new Uint8Array();
+    const xpodXid = payload.length >= 6 ? decodeXpodXidPayload(payload) : null;
+    return {
+      state: null,
+      stateName: "xpod_detected",
+      raw: frame,
+      commandCode,
+      dispensedWaterMl: null,
+      cupWeightG: null,
+      scaleG: null,
+      isTerminal: false,
+      xpodXid,
+    };
   }
 
   if (commandCode === MACHINE_INFO_COMMAND) {

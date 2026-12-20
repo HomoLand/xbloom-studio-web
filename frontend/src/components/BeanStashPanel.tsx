@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Coffee, Eye, Pencil, Play, Plus, Snowflake } from "lucide-react";
+import { Coffee, Eye, Pencil, Play, Plus, Radio, Snowflake } from "lucide-react";
 import type { BeanRecord, BeanStatus, RecipeRecord } from "../api";
 import { useI18n } from "../i18n/I18nContext";
 import {
@@ -10,8 +10,23 @@ import {
   estimatedCups,
   formatPackNumber,
 } from "../lib/beanDomain";
-import { isCoffeeContent, recipeDisplayName } from "../lib/recipeDomain";
-import { Button, EmptyState, Select, Spinner, StatusPill, cx } from "./ui";
+import { xpodRecipeToCoffeeContent } from "../lib/nfcXpod";
+import {
+  isCoffeeContent,
+  isNonExecutableXpodRecipe,
+  recipeDisplayName,
+} from "../lib/recipeDomain";
+import { RecipeCard } from "./RecipeCard";
+import {
+  Alert,
+  Button,
+  Dialog,
+  EmptyState,
+  Select,
+  Spinner,
+  StatusPill,
+  cx,
+} from "./ui";
 
 type FilterStatus = BeanStatus | "all";
 
@@ -39,6 +54,60 @@ function formatGrams(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1);
 }
 
+function XpodRecipeDialog({
+  bean,
+  onClose,
+}: {
+  bean: BeanRecord | null;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const recipe = bean?.xpod_recipe ?? null;
+  const content = useMemo(
+    () => (recipe ? xpodRecipeToCoffeeContent(recipe) : null),
+    [recipe],
+  );
+  return (
+    <Dialog
+      open={Boolean(bean && recipe)}
+      title={recipe?.name || t("beans.xpodOfficialBadge")}
+      onClose={onClose}
+      size="lg"
+    >
+      {bean && recipe && content ? (
+        <div className="space-y-4">
+          <RecipeCard
+            content={content}
+            name={recipe.name}
+            badge={
+              <div className="flex flex-wrap items-center gap-1.5">
+                <StatusPill tone="amber">
+                  {t("beans.xpodOfficialBadge")}
+                </StatusPill>
+                {bean.xpod_xid ? (
+                  <StatusPill tone="neutral">
+                    {t("recipes.xpodXidTag").replace("{xid}", bean.xpod_xid)}
+                  </StatusPill>
+                ) : null}
+              </div>
+            }
+          />
+          <Alert tone="blue">
+            <div className="text-xs leading-relaxed">
+              {t("beans.xpodNfcHint")}
+            </div>
+          </Alert>
+          <div className="flex justify-end">
+            <Button variant="secondary" size="sm" onClick={onClose}>
+              {t("common.close")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </Dialog>
+  );
+}
+
 export function BeanStashPanel({
   beans,
   activeHostRecipes,
@@ -55,6 +124,7 @@ export function BeanStashPanel({
   const { t } = useI18n();
   const [statusFilter, setStatusFilter] = useState<FilterStatus>("in_stock");
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [viewingXpodBean, setViewingXpodBean] = useState<BeanRecord | null>(null);
   const initializedFilterRef = useRef(false);
 
   const counts = useMemo(() => {
@@ -229,8 +299,8 @@ export function BeanStashPanel({
                 key={bean.bean_id}
                 className="flex min-w-0 flex-col gap-3 rounded-2xl border border-line bg-surface p-4 shadow-[0_1px_0_rgba(255,255,255,0.03)_inset]"
               >
-                <div className="flex min-w-0 items-start justify-between gap-2">
-                  <div className="min-w-0">
+                <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-[160px] flex-1">
                     <h3 className="truncate text-base font-semibold tracking-tight text-ink">
                       {bean.name}
                     </h3>
@@ -241,6 +311,11 @@ export function BeanStashPanel({
                     ) : null}
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                    {bean.xpod_xid ? (
+                      <StatusPill tone="amber">
+                        <span className="font-mono">NFC · {bean.xpod_xid}</span>
+                      </StatusPill>
+                    ) : null}
                     {ageDays != null ? (
                       <StatusPill tone="amber">
                         {t("beans.ageDays").replace("{d}", String(ageDays))}
@@ -330,11 +405,76 @@ export function BeanStashPanel({
                 ) : null}
 
                 <div className="min-w-0 space-y-1.5">
+                  {bean.xpod_recipe ? (
+                    <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-brand/30 bg-brand/8 px-2.5 py-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Radio
+                          className="h-3.5 w-3.5 shrink-0 text-brand"
+                          aria-hidden
+                        />
+                        <div className="min-w-0">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className="truncate text-xs font-medium text-ink">
+                              {bean.xpod_recipe.name}
+                            </span>
+                            <StatusPill tone="amber">
+                              {t("beans.xpodOfficialBadge")}
+                            </StatusPill>
+                          </div>
+                          <div className="truncate text-[11px] tabular-nums text-ink-faint">
+                            {bean.xpod_recipe.grind != null &&
+                            bean.xpod_recipe.grind > 0
+                              ? t("beans.xpodRecipeMetaGrind")
+                                  .replace(
+                                    "{dose}",
+                                    String(bean.xpod_recipe.dose_g ?? "—"),
+                                  )
+                                  .replace(
+                                    "{grind}",
+                                    String(bean.xpod_recipe.grind),
+                                  )
+                                  .replace(
+                                    "{water}",
+                                    String(bean.xpod_recipe.water_ml ?? "—"),
+                                  )
+                                  .replace(
+                                    "{n}",
+                                    String(bean.xpod_recipe.pours?.length ?? 0),
+                                  )
+                              : t("beans.xpodRecipeMeta")
+                                  .replace(
+                                    "{dose}",
+                                    String(bean.xpod_recipe.dose_g ?? "—"),
+                                  )
+                                  .replace(
+                                    "{water}",
+                                    String(bean.xpod_recipe.water_ml ?? "—"),
+                                  )
+                                  .replace(
+                                    "{n}",
+                                    String(bean.xpod_recipe.pours?.length ?? 0),
+                                  )}
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 shrink-0 px-2.5 text-[11px]"
+                        onClick={() => setViewingXpodBean(bean)}
+                      >
+                        <Eye className="h-3 w-3" aria-hidden />
+                        {t("beans.xpodViewRecipe")}
+                      </Button>
+                    </div>
+                  ) : null}
+
                   {linked.length > 0 ? (
                     <ul className="space-y-1.5">
                       {linked.map((r) => {
                         const c = r.latest_revision?.content;
                         const coffee = c && isCoffeeContent(c) ? c : null;
+                        const isXpod = isNonExecutableXpodRecipe(c, r.metadata);
                         const isIced = coffee?.kind === "flash-brew";
                         const label =
                           r.name || (c ? recipeDisplayName(c) : r.recipe_id);
@@ -344,7 +484,12 @@ export function BeanStashPanel({
                             className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-line bg-surface-2 px-2.5 py-2"
                           >
                             <div className="flex min-w-0 items-center gap-2">
-                              {isIced ? (
+                              {isXpod ? (
+                                <Radio
+                                  className="h-3.5 w-3.5 shrink-0 text-brand"
+                                  aria-hidden
+                                />
+                              ) : isIced ? (
                                 <Snowflake
                                   className="h-3.5 w-3.5 shrink-0 text-accent-blue"
                                   aria-hidden
@@ -369,16 +514,22 @@ export function BeanStashPanel({
                               </div>
                             </div>
                             <div className="flex shrink-0 items-center gap-1">
-                              <Button
-                                size="sm"
-                                variant="primary"
-                                className="h-7 px-2.5 text-[11px]"
-                                disabled={!r.latest_revision}
-                                onClick={() => onBrewRecipe(r)}
-                              >
-                                <Play className="h-3 w-3" aria-hidden />
-                                {t("recipes.brew")}
-                              </Button>
+                              {isXpod ? (
+                                <StatusPill tone="amber">
+                                  {t("recipes.xpodNfcBrew")}
+                                </StatusPill>
+                              ) : (
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  className="h-7 px-2.5 text-[11px]"
+                                  disabled={!r.latest_revision}
+                                  onClick={() => onBrewRecipe(r)}
+                                >
+                                  <Play className="h-3 w-3" aria-hidden />
+                                  {t("recipes.brew")}
+                                </Button>
+                              )}
                               <Button
                                 size="sm"
                                 variant="secondary"
@@ -511,6 +662,11 @@ export function BeanStashPanel({
           </ul>
         </details>
       ) : null}
+
+      <XpodRecipeDialog
+        bean={viewingXpodBean}
+        onClose={() => setViewingXpodBean(null)}
+      />
     </div>
   );
 }

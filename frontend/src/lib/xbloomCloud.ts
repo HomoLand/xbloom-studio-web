@@ -446,6 +446,7 @@ export async function syncAccountCatalog(opts: {
     const form: Record<string, unknown> = {
       ...session,
       adaptedModel: 1,
+      ...(target === "product" ? { pageNumber: 1, countPerPage: 200 } : {}),
     };
     const payload = await cloudRequest(
       BASE_URLS[region],

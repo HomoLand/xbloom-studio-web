@@ -10,6 +10,7 @@ import {
 } from "../api";
 import {
   isCoffeeContent,
+  isNonExecutableXpodRecipe,
   isTeaContent,
   recipeDisplayName,
   shortId,
@@ -27,6 +28,7 @@ export type BrewTarget = {
   revision?: RecipeRevision | null;
   recipeName?: string;
   beanId?: string | null;
+  metadata?: Record<string, unknown> | null;
 };
 
 type Props = {
@@ -58,6 +60,7 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
   const [loadedWorkflowId, setLoadedWorkflowId] = useState<string | null>(null);
 
   const content = target?.content ?? null;
+  const nonExecutableXpod = isNonExecutableXpodRecipe(content, target?.metadata);
   const kind = content ? storageKindOf(content) : "coffee";
   const name =
     target?.recipeName ||
@@ -82,6 +85,10 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
 
   const brewWebBluetooth = async () => {
     if (!target || !content) return;
+    if (nonExecutableXpod) {
+      setError(t("brew.xpodNfcOnly"));
+      return;
+    }
     if (!isCoffeeContent(content) && !isTeaContent(content)) {
       setError(t("brew.unsupported"));
       return;
@@ -104,15 +111,21 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
     const beverage = kind;
     let workflowId = loadedWorkflowId;
     try {
-      if (
+      const needsReconnect =
         bleSnapshot.phase === "idle" ||
         bleSnapshot.phase === "disconnected" ||
         bleSnapshot.phase === "error" ||
-        bleSnapshot.phase === "terminal"
-      ) {
+        bleSnapshot.phase === "terminal";
+      if (needsReconnect) {
+        // Reconnect invalidates any previous load ownership — require fresh load.
+        workflowId = null;
+        setLoadedWorkflowId(null);
         // Auto-reconnect with saved pair (no picker after first grant).
         setBusy("load");
         await connectBle();
+      } else if (workflowId && !bleSession.snapshot().loaded) {
+        workflowId = null;
+        setLoadedWorkflowId(null);
       }
 
       if (!workflowId) {
@@ -189,6 +202,10 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
 
   const brew = async () => {
     if (!target) return;
+    if (nonExecutableXpod) {
+      setError(t("brew.xpodNfcOnly"));
+      return;
+    }
     if (webBle) {
       await brewWebBluetooth();
       return;
@@ -333,6 +350,14 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
 
         <RecipeCard content={content} name={name} />
 
+        {nonExecutableXpod ? (
+          <Alert tone="amber">
+            <div className="text-xs leading-relaxed">
+              {t("brew.xpodNfcOnly")}
+            </div>
+          </Alert>
+        ) : null}
+
         <Alert tone="red">
           <div className="text-xs leading-relaxed">
             <span className="font-medium">{t("brew.safetyTitle")}：</span>
@@ -367,7 +392,7 @@ export function BrewConfirmDialog({ open, target, onClose, onStarted }: Props) {
               variant="danger"
               className="border-transparent bg-accent-red text-paper hover:brightness-110 active:brightness-95"
               onClick={() => void brew()}
-              disabled={!!busy}
+              disabled={!!busy || nonExecutableXpod}
             >
               {busy === "load"
                 ? t("brew.loading")

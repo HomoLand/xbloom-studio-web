@@ -730,6 +730,31 @@ export type TemplatesResult = {
 // Domain types - beans ("我的豆仓")
 // ---------------------------------------------------------------------------
 
+export type XpodPourMeta = {
+  ml: number;
+  temp_c: number;
+  pattern?: string;
+  pause_s?: number;
+  flow_ml_s?: number | null;
+  rpm?: number | null;
+  vibration?: string | null;
+  label?: string | null;
+};
+
+export type XpodRecipeMeta = {
+  name: string;
+  dose_g?: number | null;
+  grind?: number | null;
+  water_ml?: number | null;
+  ratio?: number | null;
+  table_id?: number | null;
+  region?: "china" | "international" | null;
+  pods_xid?: string | null;
+  pods_name?: string | null;
+  note?: string | null;
+  pours: XpodPourMeta[];
+};
+
 export type BeanStatus = "in_stock" | "frozen" | "finished";
 
 export type BeanRecord = {
@@ -749,6 +774,8 @@ export type BeanRecord = {
   pack_size_g?: number | null;
   weight_baseline_at?: string | null;
   notes?: string | null;
+  xpod_xid?: string | null;
+  xpod_recipe?: XpodRecipeMeta | null;
   recipe_count: number;
   created_at?: string | null;
   updated_at?: string | null;
@@ -770,6 +797,8 @@ export type BeanCreateInput = {
   pack_unit?: string | null;
   pack_size_g?: number | null;
   notes?: string | null;
+  xpod_xid?: string | null;
+  xpod_recipe?: XpodRecipeMeta | null;
 };
 
 export type BeanUpdateInput = Partial<BeanCreateInput>;
@@ -912,6 +941,33 @@ export type BridgeEventsResult = {
   max_seq?: number | null;
   source?: "durable" | "live" | string;
   running?: boolean;
+};
+
+/** Passive observation event from GET /api/device/live-events. */
+export type LiveBridgeEvent = {
+  seq: number;
+  time?: number | string | null;
+  state?: string | number | null;
+  state_name?: string | null;
+  command_code?: number | null;
+  report?: string | null;
+  report_values?: Record<string, unknown> | null;
+  dispensed_water_ml?: number | null;
+  cup_weight_g?: number | null;
+  scale_g?: number | null;
+  xpod_xid?: string | null;
+  [key: string]: unknown;
+};
+
+export type LiveEventsResult = {
+  running: boolean;
+  events: LiveBridgeEvent[];
+  next_since: number;
+  source?: "live" | string;
+  workflow_id?: string | null;
+  gap_detected?: boolean;
+  gap_reason?: string | null;
+  max_seq?: number | null;
 };
 
 export type WorkflowResult = {
@@ -1160,6 +1216,7 @@ export const api = {
       grams: number;
       dedupe_key?: string;
       mark_finished_if_empty?: boolean;
+      expected_xpod_xid?: string | null;
     },
   ) =>
     postJson<BeanConsumeResult>(
@@ -1236,6 +1293,8 @@ export const api = {
     get<BridgeEventsResult>(
       `/device/events?workflow_id=${encodeURIComponent(workflowId)}&since=${since}`,
     ),
+  liveEvents: (since = 0) =>
+    get<LiveEventsResult>(`/device/live-events?since=${since}`),
   scan: (timeout = 8) => get<ScanResult>(`/device/scan?timeout=${timeout}`),
   probe: (address?: string) =>
     get<ProbeResult>(

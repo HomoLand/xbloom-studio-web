@@ -100,6 +100,34 @@ function normaliseVibration(stage: Record<string, unknown>): Vibration {
   return "none";
 }
 
+export function extractXpodMeta(raw: Record<string, unknown>): {
+  xpodXid?: string;
+  xpodName?: string;
+} {
+  const podsVo =
+    raw.podsVo && typeof raw.podsVo === "object" && !Array.isArray(raw.podsVo)
+      ? (raw.podsVo as Record<string, unknown>)
+      : undefined;
+  const pickTrimmed = (
+    obj: Record<string, unknown> | undefined,
+    ...keys: string[]
+  ): string | undefined => {
+    if (!obj) return undefined;
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const xpodXid =
+    pickTrimmed(raw, "podsXid", "pods_xid") ??
+    pickTrimmed(podsVo, "id", "podsXid", "pods_xid");
+  const xpodName =
+    pickTrimmed(raw, "podsName", "pods_name") ??
+    pickTrimmed(podsVo, "theName", "name", "podsName", "pods_name");
+  return { xpodXid, xpodName };
+}
+
 function normalisePours(
   rawPours: unknown,
   opts: { tea: boolean; topRpm: number | null },
@@ -123,8 +151,8 @@ function normalisePours(
     if (volume == null && "setting_pour_over_array" in stage) {
       volume = stage.setting_pour_over_array;
     }
-    let pause = first(obj, "pausing", "pause_s", "pause");
-    if (pause == null) pause = opts.tea ? 20 : 5;
+    const pause = first(obj, "pausing", "pause_s", "pause");
+    const pauseNum = asNumber(pause) ?? (opts.tea ? 20 : 5);
     const temperature = first(
       obj,
       "temperature",
@@ -132,6 +160,7 @@ function normalisePours(
       "temp",
       "setting_bloom_temp",
     );
+    const tempNum = asNumber(temperature) ?? (opts.tea ? 90 : 92);
     let flow =
       asNumber(first(obj, "flowRate", "flow_ml_s", "flow")) ??
       (opts.tea ? 3.5 : 3.0);
@@ -139,21 +168,21 @@ function normalisePours(
     const label = first(obj, "theName", "label");
     if (opts.tea) {
       const pour: TeaPour = {
-        ml: Math.round(Number(volume) || 0),
-        temp_c: Math.round(Number(temperature) || 90),
+        ml: Math.round(asNumber(volume) ?? 0),
+        temp_c: Math.round(tempNum),
         pattern,
-        pause_s: Math.round(Number(pause) || 20),
+        pause_s: Math.round(pauseNum),
         flow_ml_s: flow,
       };
       if (label) pour.label = String(label);
       return pour;
     }
     const pour: CoffeePour = {
-      ml: Math.round(Number(volume) || 0),
-      temp_c: Math.round(Number(temperature) || 92),
+      ml: Math.round(asNumber(volume) ?? 0),
+      temp_c: Math.round(tempNum),
       pattern,
       vibration: normaliseVibration(stage),
-      pause_s: Math.round(Number(pause) || 5),
+      pause_s: Math.round(pauseNum),
       flow_ml_s: flow,
       rpm:
         pattern === "center"
@@ -221,6 +250,24 @@ export function normaliseCloudRecipe(
     asNumber(raw.isEnableBypassWater) === 1
       ? asNumber(first(raw, "bypassVolume", "bypass_ml"))!
       : 0);
+  const podsVo =
+    raw.podsVo && typeof raw.podsVo === "object" && !Array.isArray(raw.podsVo)
+      ? (raw.podsVo as Record<string, unknown>)
+      : undefined;
+  const pickNote = (
+    obj: Record<string, unknown> | undefined,
+    ...keys: string[]
+  ): string => {
+    if (!obj) return "";
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return "";
+  };
+  const note =
+    pickNote(raw, "note", "notes", "describe", "description") ||
+    pickNote(podsVo, "introduce", "flavor");
   const content: CoffeeRecipeContent = {
     name: String(first(raw, "theName", "name") ?? "Unnamed coffee"),
     kind: "hot",
@@ -230,7 +277,7 @@ export function normaliseCloudRecipe(
     ratio: ratio ?? (dose > 0 ? waterMl / dose : 16),
     water_ml: waterMl,
     hot_water_ml: waterMl,
-    note: "",
+    note,
     pours,
   };
   return {
@@ -273,6 +320,7 @@ export function importCloudSyncTargets(
           "shareMemberName",
           "author",
         );
+        const xpodMeta = extractXpodMeta(raw);
         const entry = saveUserRecipe(norm.content, {
           recipeId,
           source,
@@ -287,6 +335,8 @@ export function importCloudSyncTargets(
             typeof shareAuthor === "string" && shareAuthor.trim()
               ? shareAuthor.trim()
               : undefined,
+          xpodXid: xpodMeta.xpodXid,
+          xpodName: xpodMeta.xpodName,
         });
         entries.push(entry);
         st.imported += 1;
@@ -357,6 +407,11 @@ export async function importShareLink(
     remoteHint != null
       ? `share:${detail.region}:${remoteHint}`
       : `share:${detail.region}:${hashName(norm.name)}`;
+  const voXpod = extractXpodMeta(vo);
+  const rawXpod =
+    detail.raw && typeof detail.raw === "object"
+      ? extractXpodMeta(detail.raw as Record<string, unknown>)
+      : {};
   return saveUserRecipe(norm.content, {
     recipeId,
     source: "shared",
@@ -365,5 +420,7 @@ export async function importShareLink(
     origin: "shared",
     shareLink: detail.share_link,
     shareAuthor: detail.share_author,
+    xpodXid: voXpod.xpodXid ?? rawXpod.xpodXid,
+    xpodName: voXpod.xpodName ?? rawXpod.xpodName,
   });
 }

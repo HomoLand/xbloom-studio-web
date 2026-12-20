@@ -16,14 +16,18 @@ import {
   Dices,
   Pause,
   Play,
+  Radio,
   RefreshCw,
   Sparkles,
   Square,
+  X,
   XCircle,
 } from "lucide-react";
 import {
   api,
+  ApiError,
   newRequestId,
+  type BeanRecord,
   type BridgeEvent,
   type BridgeState,
 } from "../api";
@@ -31,6 +35,7 @@ import {
   BrewConfirmDialog,
   type BrewTarget,
 } from "../components/BrewConfirmDialog";
+import { RecipeCard } from "../components/RecipeCard";
 import {
   Alert,
   Button,
@@ -38,9 +43,20 @@ import {
   MatrixReadout,
   PageHeader,
   Panel,
+  Select,
   Spinner,
   StatusPill,
 } from "../components/ui";
+import { beanPackCounts, formatPackNumber, isPackTrackedBean } from "../lib/beanDomain";
+import {
+  findBeanByXpodXid,
+  liveEventToBridgeEvent,
+  reducePassiveBridgeNfc,
+  resetPassiveNfcState,
+  xpodRecipeToCoffeeContent,
+  type AutoSettleCandidate,
+  type PassiveNfcState,
+} from "../lib/nfcXpod";
 import {
   analyzeBrewTelemetry,
   appendBridgeTelemetrySamples,
@@ -54,6 +70,7 @@ import { useI18n } from "../i18n/I18nContext";
 import {
   findLocalRecipeForRebrew,
   toLatestRevision,
+  toRecipeRecord,
 } from "../lib/localRecipes";
 import { isStaticDeploy } from "../lib/deploy";
 import { useMachine } from "../machine/MachineContext";
@@ -148,9 +165,43 @@ export default function Dashboard() {
    * Storage is never rewritten; no hardware mutation on acknowledgement.
    */
   const [ackedActiveId, setAckedActiveId] = useState<string | null>(null);
+  const [beans, setBeans] = useState<BeanRecord[]>([]);
+  const [nfcListenBusy, setNfcListenBusy] = useState<"connect" | null>(null);
+  const [passiveNfc, setPassiveNfc] = useState<PassiveNfcState>(() =>
+    resetPassiveNfcState(),
+  );
+  // Latch autoSettleCandidate because reducePassiveBridgeNfc resets it on the next poll.
+  const [pendingAutoSettle, setPendingAutoSettle] =
+    useState<AutoSettleCandidate | null>(null);
+  const [passiveTelemetrySamples, setPassiveTelemetrySamples] = useState<
+    TelemetrySample[]
+  >([]);
+  const [nfcBindBeanId, setNfcBindBeanId] = useState("");
+  const [nfcBindBusy, setNfcBindBusy] = useState(false);
+  const [nfcRecipeExpanded, setNfcRecipeExpanded] = useState(false);
+  const [nfcToast, setNfcToast] = useState<string | null>(null);
+  const [nfcDeductError, setNfcDeductError] = useState<{
+    dedupeKey: string;
+    message: string;
+    isMismatch: boolean;
+  } | null>(null);
 
   const statusInFlight = useRef(false);
   const eventsInFlight = useRef(false);
+  const liveInFlightRef = useRef(false);
+  const liveCursorRef = useRef<{
+    since: number;
+    instanceId: string | null;
+    generation: number;
+    initialized: boolean;
+  }>({ since: 0, instanceId: null, generation: 0, initialized: false });
+  const passiveNfcRef = useRef<PassiveNfcState>(resetPassiveNfcState());
+  const passiveTelemetryRef = useRef<TelemetrySample[]>([]);
+  const passiveTelemetryCarryRef = useRef<TelemetryCarry>(
+    initialTelemetryCarry(),
+  );
+  const settledDedupeKeysRef = useRef(new Set<string>());
+  const settlingDedupeKeysRef = useRef(new Set<string>());
   const cursorRef = useRef<EventCursorState>(initialEventCursor());
   const bridgeRef = useRef<BridgeState | null>(null);
   const trackedRef = useRef<string | null>(null);
@@ -208,6 +259,9 @@ export default function Dashboard() {
       }),
     [bridge, summary, terminalEventProof],
   );
+  const bridgeHasActiveWorkflow =
+    Boolean(asTrimmedString(bridge?.active_workflow_id)) ||
+    (Boolean(trackedId) && !durableTerminal);
 
   const finalSummary = useMemo(() => {
     const lastOp =
@@ -883,6 +937,403 @@ export default function Dashboard() {
     });
   }, [trackedId, durableTerminal]);
 
+  // Load host beans for NFC XID resolution & inline binding.
+  useEffect(() => {
+    if (isStaticDeploy()) {
+      setBeans([]);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listBeans()
+      .then((res) => {
+        if (!cancelled) setBeans(res.beans);
+      })
+      .catch(() => {
+        /* non-fatal on Dashboard */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const resetPassiveBridgeSession = useCallback(() => {
+    liveCursorRef.current = {
+      since: 0,
+      instanceId: null,
+      generation: liveCursorRef.current.generation + 1,
+      initialized: false,
+    };
+    const fresh = resetPassiveNfcState();
+    passiveNfcRef.current = fresh;
+    passiveTelemetryRef.current = [];
+    passiveTelemetryCarryRef.current = initialTelemetryCarry();
+    setPassiveNfc(fresh);
+    setPendingAutoSettle(null);
+    setPassiveTelemetrySamples([]);
+    setNfcRecipeExpanded(false);
+    setNfcDeductError(null);
+  }, []);
+
+  const bridgeListening =
+    !staticDeploy &&
+    driver === "bridge" &&
+    Boolean(bridge?.running) &&
+    Boolean(bridge?.connected) &&
+    !bridgeHasActiveWorkflow;
+
+  // Bridge passive live-events polling (strictly mutually exclusive with Web BLE).
+  useEffect(() => {
+    if (!bridgeListening) {
+      resetPassiveBridgeSession();
+      return;
+    }
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const POLL_MS = 1500;
+
+    const pollLive = async () => {
+      if (cancelled || stopPollsRef.current || authStoppedRef.current) return;
+      if (liveInFlightRef.current) return;
+
+      const curInst = asTrimmedString(bridgeRef.current?.instance_id) || "default";
+      if (
+        liveCursorRef.current.initialized &&
+        liveCursorRef.current.instanceId &&
+        liveCursorRef.current.instanceId !== curInst
+      ) {
+        resetPassiveBridgeSession();
+      }
+
+      const gen = liveCursorRef.current.generation;
+      const since = liveCursorRef.current.since;
+      const isBootstrap = !liveCursorRef.current.initialized;
+
+      liveInFlightRef.current = true;
+      try {
+        const page = await api.liveEvents(since);
+        if (
+          cancelled ||
+          stopPollsRef.current ||
+          liveCursorRef.current.generation !== gen
+        ) {
+          return;
+        }
+        const latestInst =
+          asTrimmedString(bridgeRef.current?.instance_id) || curInst;
+        const instanceChanged =
+          !isBootstrap &&
+          liveCursorRef.current.instanceId != null &&
+          liveCursorRef.current.instanceId !== latestInst;
+        const cursorRegressed =
+          typeof page.next_since === "number" && page.next_since < since;
+        if (
+          instanceChanged ||
+          page.gap_detected ||
+          cursorRegressed ||
+          page.workflow_id != null
+        ) {
+          resetPassiveBridgeSession();
+          if (page.workflow_id != null) {
+            void pollStatus();
+          }
+          return;
+        }
+
+        const incoming = page.events ?? [];
+        const prev = isBootstrap ? resetPassiveNfcState() : passiveNfcRef.current;
+        const next = reducePassiveBridgeNfc(prev, incoming, {
+          instanceId: latestInst,
+          isBootstrap,
+        });
+
+        const startedNewSession =
+          next.activeXid !== prev.activeXid || next.detectSeq !== prev.detectSeq;
+
+        if (isBootstrap || startedNewSession) {
+          passiveTelemetryRef.current = [];
+          passiveTelemetryCarryRef.current = initialTelemetryCarry();
+          setPassiveTelemetrySamples([]);
+          if (startedNewSession) {
+            setPendingAutoSettle(null);
+            setNfcRecipeExpanded(false);
+            setNfcDeductError(null);
+          }
+        }
+
+        if (
+          !isBootstrap &&
+          incoming.length > 0 &&
+          next.sawActive &&
+          (!next.completed || !prev.completed)
+        ) {
+          const bridgeEvs = incoming.map(liveEventToBridgeEvent);
+          const updated = appendBridgeTelemetrySamples(
+            passiveTelemetryRef.current,
+            bridgeEvs,
+            passiveTelemetryCarryRef.current,
+          );
+          passiveTelemetryCarryRef.current = updated.carry;
+          if (updated.samples !== passiveTelemetryRef.current) {
+            passiveTelemetryRef.current = updated.samples;
+            setPassiveTelemetrySamples(updated.samples);
+          }
+        }
+
+        passiveNfcRef.current = next;
+        setPassiveNfc(next);
+
+        if (next.autoSettleCandidate) {
+          setPendingAutoSettle(next.autoSettleCandidate);
+        }
+
+        liveCursorRef.current = {
+          since:
+            typeof page.next_since === "number" ? page.next_since : since,
+          instanceId: latestInst,
+          generation: gen,
+          initialized: true,
+        };
+      } catch {
+        /* passive observer fails quietly without disturbing main status */
+      } finally {
+        liveInFlightRef.current = false;
+      }
+    };
+
+    const schedule = () => {
+      if (cancelled || stopPollsRef.current || authStoppedRef.current) return;
+      timer = setTimeout(async () => {
+        await pollLive();
+        schedule();
+      }, POLL_MS);
+    };
+
+    void pollLive().then(() => schedule());
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [bridgeListening, pollStatus, resetPassiveBridgeSession]);
+
+  const handleBridgeNfcConnect = useCallback(async () => {
+    if (nfcListenBusy || actionBusy !== null) return;
+    setActionError(null);
+    setActionGuidance(null);
+    setNfcListenBusy("connect");
+    try {
+      await api.connect();
+      await pollStatus({ clearStickyBusy: true });
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (!stopPollsRef.current) setNfcListenBusy(null);
+    }
+  }, [actionBusy, nfcListenBusy, pollStatus]);
+
+  // Unified passive NFC view (strictly mutually exclusive by driver).
+  const activeNfc = useMemo(() => {
+    if (staticDeploy) return null;
+    if (driver === "bridge") {
+      if (!passiveNfc.activeXid) return null;
+      return {
+        source: "bridge" as const,
+        xid: passiveNfc.activeXid,
+        sawActive: passiveNfc.sawActive,
+        completed: passiveNfc.completed,
+        isHistorical: passiveNfc.isHistorical,
+        dedupeKey: passiveNfc.dedupeKey,
+        autoSettleCandidate: pendingAutoSettle,
+      };
+    }
+    if (driver === "web-bluetooth") {
+      const px = bleSnapshot.passiveXpod;
+      if (!px) return null;
+      const autoSettle: AutoSettleCandidate | null =
+        px.sawActive && px.completed && !px.settled && px.dedupeKey
+          ? { xid: px.xid, dedupeKey: px.dedupeKey }
+          : null;
+      return {
+        source: "web-bluetooth" as const,
+        xid: px.xid,
+        sawActive: px.sawActive,
+        completed: px.completed,
+        isHistorical: false,
+        dedupeKey: px.dedupeKey,
+        autoSettleCandidate: autoSettle,
+      };
+    }
+    return null;
+  }, [
+    staticDeploy,
+    driver,
+    passiveNfc,
+    pendingAutoSettle,
+    bleSnapshot.passiveXpod,
+  ]);
+
+  const matchedNfcBean = useMemo(
+    () => (activeNfc ? findBeanByXpodXid(beans, activeNfc.xid) : null),
+    [beans, activeNfc],
+  );
+
+  const sortedBindableBeans = useMemo(() => {
+    const rank = (b: BeanRecord) => {
+      const stock = b.status === "in_stock" ? 0 : b.status === "frozen" ? 1 : 2;
+      const pack = isPackTrackedBean(b) ? 0 : 1;
+      return stock * 2 + pack;
+    };
+    return [...beans].sort((a, b) => rank(a) - rank(b));
+  }, [beans]);
+
+  const settleNfcBean = useCallback(
+    async (
+      bean: BeanRecord,
+      dedupeKey: string,
+      expectedXid: string,
+    ): Promise<void> => {
+      if (
+        settledDedupeKeysRef.current.has(dedupeKey) ||
+        settlingDedupeKeysRef.current.has(dedupeKey)
+      ) {
+        return;
+      }
+      settlingDedupeKeysRef.current.add(dedupeKey);
+      setNfcDeductError((prev) => (prev?.dedupeKey === dedupeKey ? null : prev));
+      const grams = bean.pack_size_g ?? bean.xpod_recipe?.dose_g ?? 15;
+      try {
+        const res = await api.consumeBean(bean.bean_id, {
+          grams,
+          dedupe_key: dedupeKey,
+          expected_xpod_xid: expectedXid,
+        });
+        settledDedupeKeysRef.current.add(dedupeKey);
+        bleSession.markPassiveXpodSettled(dedupeKey);
+        setBeans((prev) =>
+          prev.map((b) => (b.bean_id === res.bean.bean_id ? res.bean : b)),
+        );
+        setPendingAutoSettle((prev) =>
+          prev?.dedupeKey === dedupeKey ? null : prev,
+        );
+        if (
+          res.deducted_g > 0 &&
+          !res.duplicate &&
+          !res.skipped_untracked
+        ) {
+          const msg = isPackTrackedBean(bean)
+            ? t("dashboard.nfcAutoDeducted")
+                .replace("{name}", bean.name)
+                .replace("{unit}", bean.pack_unit!.trim())
+            : t("dashboard.nfcAutoDeductedGrams")
+                .replace("{name}", bean.name)
+                .replace("{g}", String(res.deducted_g));
+          setNfcToast(msg);
+        }
+      } catch (e) {
+        const isMismatch = e instanceof ApiError && e.status === 409;
+        if (isMismatch) {
+          settledDedupeKeysRef.current.add(dedupeKey);
+          bleSession.markPassiveXpodSettled(dedupeKey);
+          setPendingAutoSettle((prev) =>
+            prev?.dedupeKey === dedupeKey ? null : prev,
+          );
+          setNfcDeductError({
+            dedupeKey,
+            message: t("dashboard.nfcDeductMismatch"),
+            isMismatch: true,
+          });
+        } else {
+          setNfcDeductError({
+            dedupeKey,
+            message: t("dashboard.nfcDeductError").replace(
+              "{msg}",
+              e instanceof Error ? e.message : String(e),
+            ),
+            isMismatch: false,
+          });
+        }
+      } finally {
+        settlingDedupeKeysRef.current.delete(dedupeKey);
+      }
+    },
+    [bleSession, t],
+  );
+
+  // Idempotent auto-deduct effect when a live brew completes for a matched bean.
+  useEffect(() => {
+    if (staticDeploy || !activeNfc) return;
+    const candidate = activeNfc.autoSettleCandidate;
+    if (!candidate) return;
+    const bean = findBeanByXpodXid(beans, candidate.xid);
+    if (!bean || bean.remaining_g == null) return;
+    if (
+      settledDedupeKeysRef.current.has(candidate.dedupeKey) ||
+      settlingDedupeKeysRef.current.has(candidate.dedupeKey)
+    ) {
+      return;
+    }
+    if (nfcDeductError?.dedupeKey === candidate.dedupeKey) return;
+    void settleNfcBean(bean, candidate.dedupeKey, candidate.xid);
+  }, [staticDeploy, activeNfc, beans, nfcDeductError, settleNfcBean]);
+
+  const handleNfcBind = useCallback(async () => {
+    if (!activeNfc || !nfcBindBeanId || nfcBindBusy) return;
+    setNfcBindBusy(true);
+    setActionError(null);
+    try {
+      const res = await api.updateBean(nfcBindBeanId, {
+        xpod_xid: activeNfc.xid,
+      });
+      setBeans((prev) =>
+        prev.map((b) => (b.bean_id === res.bean.bean_id ? res.bean : b)),
+      );
+      setNfcBindBeanId("");
+      setNfcToast(
+        t("dashboard.nfcBoundToast")
+          .replace("{xid}", activeNfc.xid)
+          .replace("{name}", res.bean.name),
+      );
+      // Note: if pendingAutoSettle is already latched (or Web BLE passiveXpod completed),
+      // the auto-deduct effect triggers automatically on the updated beans state.
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setNfcBindBusy(false);
+    }
+  }, [activeNfc, nfcBindBeanId, nfcBindBusy, t]);
+
+  const handleDismissNfcCard = useCallback(() => {
+    if (driver === "bridge") {
+      const fresh = resetPassiveNfcState();
+      passiveNfcRef.current = fresh;
+      passiveTelemetryRef.current = [];
+      passiveTelemetryCarryRef.current = initialTelemetryCarry();
+      setPassiveNfc(fresh);
+      setPendingAutoSettle(null);
+      setPassiveTelemetrySamples([]);
+    } else if (driver === "web-bluetooth") {
+      bleSession.clearPassiveXpod();
+    }
+    setNfcRecipeExpanded(false);
+    setNfcDeductError(null);
+  }, [driver, bleSession]);
+
+  const nfcTelemetrySamples =
+    activeNfc?.source === "bridge"
+      ? passiveTelemetrySamples
+      : activeNfc?.source === "web-bluetooth" && activeNfc.sawActive
+        ? (bleSnapshot.telemetrySamples ?? [])
+        : [];
+  const nfcRecipeContent = useMemo(
+    () =>
+      matchedNfcBean?.xpod_recipe
+        ? xpodRecipeToCoffeeContent(matchedNfcBean.xpod_recipe)
+        : null,
+    [matchedNfcBean?.xpod_recipe],
+  );
+
   const bridgeTitle =
     asTrimmedString(summaryObj?.recipe_name) ||
     asTrimmedString(summaryObj?.name) ||
@@ -900,11 +1351,13 @@ export default function Dashboard() {
       return;
     }
     const rev = toLatestRevision(entry);
+    const rec = toRecipeRecord(entry);
     setBrewTarget({
       recipeRevisionId: rev.revision_id,
       content: entry.content,
       revision: rev,
       recipeName: entry.name,
+      metadata: rec.metadata,
     });
   };
 
@@ -989,6 +1442,240 @@ export default function Dashboard() {
             </div>
           </div>
         </Alert>
+      ) : null}
+
+      {nfcToast ? (
+        <Alert tone="green" className="mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm">{nfcToast}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="h-7 px-2.5 text-xs"
+              onClick={() => setNfcToast(null)}
+            >
+              {t("common.close")}
+            </Button>
+          </div>
+        </Alert>
+      ) : null}
+
+      {activeNfc ? (
+        <section
+          className="mb-4 rounded-2xl border border-brand/35 bg-surface p-4 shadow-[0_1px_0_rgba(255,255,255,0.03)_inset]"
+          data-testid="nfc-recognition-card"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Radio className="h-4 w-4 shrink-0 text-brand" aria-hidden />
+              <h2 className="text-sm font-semibold text-ink">
+                {t("dashboard.nfcCardTitle")}
+              </h2>
+              <StatusPill tone="amber">
+                <span className="font-mono">{activeNfc.xid}</span>
+              </StatusPill>
+              <StatusPill
+                tone={
+                  activeNfc.completed
+                    ? "green"
+                    : activeNfc.sawActive
+                      ? "amber"
+                      : "blue"
+                }
+              >
+                {activeNfc.completed
+                  ? t("dashboard.nfcStateCompleted")
+                  : activeNfc.sawActive
+                    ? t("dashboard.nfcStateBrewing")
+                    : t("dashboard.nfcStateDetected")}
+              </StatusPill>
+            </div>
+            <button
+              type="button"
+              onClick={handleDismissNfcCard}
+              aria-label={t("common.close")}
+              className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-surface-2 px-2.5 text-[11px] font-medium text-ink-muted hover:text-ink"
+            >
+              <X className="h-3 w-3" aria-hidden />
+              {t("common.close")}
+            </button>
+          </div>
+
+          {matchedNfcBean ? (
+            <div className="mt-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface-2 px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-ink">
+                    {matchedNfcBean.name}
+                  </div>
+                  {matchedNfcBean.remaining_g != null ? (
+                    <div className="mt-0.5 text-xs tabular-nums text-ink-muted">
+                      {(() => {
+                        const pc = beanPackCounts(matchedNfcBean);
+                        if (pc && pc.remaining != null) {
+                          return t("dashboard.nfcRemainingPack")
+                            .replace("{rem}", formatPackNumber(pc.remaining))
+                            .replaceAll("{unit}", pc.unit)
+                            .replace("{size}", formatPackNumber(pc.sizeG));
+                        }
+                        return t("dashboard.nfcRemainingGrams").replace(
+                          "{rem}",
+                          String(matchedNfcBean.remaining_g),
+                        );
+                      })()}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {matchedNfcBean.xpod_recipe ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 px-2.5 text-[11px]"
+                      onClick={() => setNfcRecipeExpanded((v) => !v)}
+                    >
+                      {nfcRecipeExpanded
+                        ? t("dashboard.nfcHideRecipe")
+                        : t("dashboard.nfcViewRecipe")}
+                    </Button>
+                  ) : null}
+                  {activeNfc.isHistorical &&
+                  activeNfc.completed &&
+                  activeNfc.dedupeKey &&
+                  matchedNfcBean.remaining_g != null &&
+                  !settledDedupeKeysRef.current.has(activeNfc.dedupeKey) ? (
+                    <Button
+                      size="sm"
+                      variant="brand"
+                      className="h-7 px-2.5 text-[11px]"
+                      onClick={() =>
+                        void settleNfcBean(
+                          matchedNfcBean,
+                          activeNfc.dedupeKey!,
+                          activeNfc.xid,
+                        )
+                      }
+                    >
+                      {isPackTrackedBean(matchedNfcBean)
+                        ? t("dashboard.nfcManualDeduct").replace(
+                            "{unit}",
+                            matchedNfcBean.pack_unit!.trim(),
+                          )
+                        : t("dashboard.nfcManualDeductGrams").replace(
+                            "{g}",
+                            String(
+                              matchedNfcBean.pack_size_g ??
+                                matchedNfcBean.xpod_recipe?.dose_g ??
+                                15,
+                            ),
+                          )}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+
+              {activeNfc.isHistorical && activeNfc.completed ? (
+                <p className="text-xs text-ink-faint">
+                  {t("dashboard.nfcHistoricalHint")}
+                </p>
+              ) : null}
+
+              {!activeNfc.sawActive && !activeNfc.completed ? (
+                <p className="text-xs text-ink-faint">
+                  {t("dashboard.nfcWaitingBrew")}
+                </p>
+              ) : null}
+
+              {nfcDeductError &&
+              activeNfc.dedupeKey === nfcDeductError.dedupeKey ? (
+                <Alert tone="amber">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span>{nfcDeductError.message}</span>
+                    {!nfcDeductError.isMismatch ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 px-2.5 text-[11px]"
+                        onClick={() => {
+                          setNfcDeductError(null);
+                          void settleNfcBean(
+                            matchedNfcBean,
+                            nfcDeductError.dedupeKey,
+                            activeNfc.xid,
+                          );
+                        }}
+                      >
+                        {t("dashboard.nfcRetryDeduct")}
+                      </Button>
+                    ) : null}
+                  </div>
+                </Alert>
+              ) : null}
+
+              {nfcTelemetrySamples.length > 1 ? (
+                <div className="rounded-xl border border-line bg-surface-2 px-3 py-2.5">
+                  <div className="mb-1.5 text-[11px] text-ink-muted">
+                    {t("dashboard.liveTelemetry")}
+                  </div>
+                  <LiveTelemetryChart samples={nfcTelemetrySamples} />
+                </div>
+              ) : null}
+
+              {nfcRecipeExpanded && nfcRecipeContent ? (
+                <RecipeCard
+                  content={nfcRecipeContent}
+                  name={matchedNfcBean.xpod_recipe?.name}
+                  compact
+                  badge={
+                    <StatusPill tone="amber">
+                      {t("beans.xpodOfficialBadge")}
+                    </StatusPill>
+                  }
+                />
+              ) : null}
+            </div>
+          ) : (
+            <div className="mt-3 space-y-2.5 rounded-xl border border-line bg-surface-2 p-3">
+              <div className="text-sm font-medium text-ink">
+                {t("dashboard.nfcUnboundTitle").replace("{xid}", activeNfc.xid)}
+              </div>
+              <p className="text-xs text-ink-muted">
+                {t("dashboard.nfcUnboundHint")}
+              </p>
+              {beans.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select
+                    aria-label={t("dashboard.nfcBindAction")}
+                    className="h-8 min-w-[160px] flex-1 text-xs"
+                    value={nfcBindBeanId}
+                    disabled={nfcBindBusy}
+                    onChange={(e) => setNfcBindBeanId(e.target.value)}
+                  >
+                    <option value="">
+                      {t("dashboard.nfcBindSelectPlaceholder")}
+                    </option>
+                    {sortedBindableBeans.map((b) => (
+                      <option key={b.bean_id} value={b.bean_id}>
+                        {b.name}
+                        {b.xpod_xid ? ` (${b.xpod_xid})` : ""}
+                      </option>
+                    ))}
+                  </Select>
+                  <Button
+                    size="sm"
+                    variant="brand"
+                    disabled={!nfcBindBeanId || nfcBindBusy}
+                    onClick={() => void handleNfcBind()}
+                  >
+                    {nfcBindBusy
+                      ? t("common.loading")
+                      : t("dashboard.nfcBindAction")}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </section>
       ) : null}
 
       <div className="mb-5 grid gap-3 sm:grid-cols-3">
@@ -1443,6 +2130,12 @@ export default function Dashboard() {
                         ? t("dashboard.readyToBrew")
                         : t("settings.bridgeOffline")}
                   </StatusPill>
+                  {bridge.connected && !bridgeHasActiveWorkflow && bridge.running ? (
+                    <StatusPill tone="green">
+                      <Radio className="mr-1 h-3 w-3" aria-hidden />
+                      {t("dashboard.listeningNfc")}
+                    </StatusPill>
+                  ) : null}
                   {recoveryRequired ? (
                     <StatusPill tone="amber">{t("dashboard.recovery")}</StatusPill>
                   ) : null}
@@ -1573,7 +2266,7 @@ export default function Dashboard() {
                   ) : null}
                 </div>
 
-                {!trackedId ? (
+                {!bridgeHasActiveWorkflow ? (
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                     <p className="text-xs leading-relaxed text-ink-muted">
                       {bridge.running
@@ -1581,6 +2274,29 @@ export default function Dashboard() {
                         : t("dashboard.bridgeDown")}
                     </p>
                     <div className="flex flex-wrap gap-2">
+                      {bridge.running && !bridge.connected ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          data-testid="bridge-listen-nfc-btn"
+                          disabled={actionBusy !== null || nfcListenBusy !== null}
+                          onClick={() => void handleBridgeNfcConnect()}
+                        >
+                          <Radio className="h-3.5 w-3.5" aria-hidden />
+                          {nfcListenBusy === "connect"
+                            ? t("common.loading")
+                            : t("dashboard.listenNfc")}
+                        </Button>
+                      ) : null}
+                      {bridge.running && bridge.connected ? (
+                        <Link
+                          to="/settings"
+                          data-testid="bridge-stop-listen-nfc-btn"
+                          className="inline-flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface-2 px-3 text-xs font-medium text-ink transition-colors hover:bg-surface-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+                        >
+                          {t("dashboard.stopListenNfc")}
+                        </Link>
+                      ) : null}
                       <Link
                         to="/recipes"
                         className="inline-flex h-8 items-center gap-1.5 rounded-full bg-brand px-3.5 text-xs font-medium text-paper hover:brightness-110"
@@ -1592,7 +2308,7 @@ export default function Dashboard() {
                         <Button
                           variant="secondary"
                           size="sm"
-                          disabled={actionBusy !== null}
+                          disabled={actionBusy !== null || nfcListenBusy !== null}
                           onClick={handleInlineBleConnect}
                         >
                           {t("dashboard.connectBleInline")}

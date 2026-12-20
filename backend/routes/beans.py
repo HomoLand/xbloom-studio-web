@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterator
@@ -26,7 +27,65 @@ BeanStatus = Literal["in_stock", "frozen", "finished"]
 BeanName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 _STATUS_RANK = {"in_stock": 0, "frozen": 1, "finished": 2}
 _COLUMNS = {"name", "origin", "process", "roast_level", "altitude", "flavor_notes", "roast_date"}
-_META_FIELDS = {"roaster", "status", "weight_g", "pack_unit", "pack_size_g", "notes"}
+_META_FIELDS = {
+    "roaster",
+    "status",
+    "weight_g",
+    "pack_unit",
+    "pack_size_g",
+    "notes",
+    "xpod_xid",
+    "xpod_recipe",
+}
+_XPOD_XID_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
+
+
+def _clean_xpod_str(value: str) -> str:
+    return value.strip("\x00 \t\r\n")
+
+
+def _normalize_xpod_xid(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = _clean_xpod_str(value)
+    if not cleaned:
+        return None
+    if not _XPOD_XID_RE.fullmatch(cleaned):
+        raise ValueError("xpod_xid must be 1-6 ASCII alphanumeric characters")
+    return cleaned.upper()
+
+
+def _meta_xpod_xid(meta: dict[str, Any]) -> str | None:
+    raw = meta.get("xpod_xid")
+    if not isinstance(raw, str):
+        return None
+    cleaned = _clean_xpod_str(raw)
+    return cleaned.upper() if cleaned else None
+
+
+class XpodPourMeta(StrictRequestModel):
+    ml: float = Field(gt=0, le=500)
+    temp_c: float = Field(ge=0, le=100)
+    pattern: str = Field(default="spiral", max_length=32)
+    pause_s: float = Field(default=0, ge=0, le=600)
+    flow_ml_s: float | None = Field(default=None, gt=0, le=10)
+    rpm: int | None = Field(default=None, ge=0, le=300)
+    vibration: str | None = Field(default=None, max_length=32)
+    label: str | None = Field(default=None, max_length=80)
+
+
+class XpodRecipeMeta(StrictRequestModel):
+    name: str = Field(min_length=1, max_length=160)
+    dose_g: float | None = Field(default=None, gt=0, le=100)
+    grind: int | None = Field(default=None, ge=0, le=100)
+    water_ml: float | None = Field(default=None, gt=0, le=1000)
+    ratio: float | None = Field(default=None, gt=0, le=50)
+    table_id: int | None = Field(default=None, ge=1)
+    region: Literal["china", "international"] | None = None
+    pods_xid: str | None = Field(default=None, max_length=32)
+    pods_name: str | None = Field(default=None, max_length=160)
+    note: str | None = Field(default=None, max_length=500)
+    pours: list[XpodPourMeta] = Field(default_factory=list, max_length=12)
 
 
 class _BeanFields(StrictRequestModel):
@@ -42,6 +101,8 @@ class _BeanFields(StrictRequestModel):
     pack_unit: str | None = Field(default=None, max_length=16)
     pack_size_g: float | None = Field(default=None, strict=True, gt=0, le=500)
     notes: str | None = Field(default=None, max_length=1000)
+    xpod_xid: str | None = None
+    xpod_recipe: XpodRecipeMeta | None = None
 
     @field_validator("pack_unit", mode="before")
     @classmethod
@@ -54,6 +115,13 @@ class _BeanFields(StrictRequestModel):
     @classmethod
     def _round_pack_size(cls, value: float | None) -> float | None:
         return None if value is None else round(value, 1)
+
+    @field_validator("xpod_xid", mode="before")
+    @classmethod
+    def _validate_xpod_xid(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return _normalize_xpod_xid(value)
+        return value
 
 
 class CreateBeanBody(_BeanFields):
@@ -77,6 +145,17 @@ class ConsumeBeanBody(StrictRequestModel):
     grams: float = Field(gt=0, le=500)
     dedupe_key: str | None = Field(default=None, min_length=1, max_length=200)
     mark_finished_if_empty: bool = False
+    expected_xpod_xid: str | None = Field(default=None, max_length=16)
+
+    @field_validator("expected_xpod_xid")
+    @classmethod
+    def _validate_expected_xpod_xid(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _normalize_xpod_xid(value)
+        if cleaned is None:
+            raise ValueError("expected_xpod_xid must not be empty")
+        return cleaned
 
 
 @contextmanager
@@ -122,6 +201,7 @@ def _recipe_counts(conn: sqlite3.Connection) -> Counter[str]:
 def _normalize_bean(row_dict: dict[str, Any], recipe_count: int) -> dict[str, Any]:
     meta = row_dict["metadata"]
     status = meta.get("status")
+    raw_recipe = meta.get("xpod_recipe")
     return {
         **row_dict,
         "status": status if isinstance(status, str) and status in _STATUS_RANK else "in_stock",
@@ -132,8 +212,26 @@ def _normalize_bean(row_dict: dict[str, Any], recipe_count: int) -> dict[str, An
         "pack_size_g": meta.get("pack_size_g"),
         "weight_baseline_at": meta.get("weight_baseline_at"),
         "notes": meta.get("notes"),
+        "xpod_xid": _meta_xpod_xid(meta),
+        "xpod_recipe": raw_recipe if isinstance(raw_recipe, dict) else None,
         "recipe_count": recipe_count,
     }
+
+
+def _ensure_unique_xpod_xid(
+    conn: sqlite3.Connection, xpod_xid: str | None, *, exclude_bean_id: str | None = None
+) -> None:
+    if not xpod_xid:
+        return
+    for row in conn.execute("SELECT bean_id, metadata_json FROM beans"):
+        if exclude_bean_id is not None and row["bean_id"] == exclude_bean_id:
+            continue
+        if _meta_xpod_xid(_json_object(row["metadata_json"])) == xpod_xid:
+            _raise_http(
+                409,
+                "conflict",
+                f"xpod_xid {xpod_xid!r} is already assigned to another bean",
+            )
 
 
 def list_normalized_beans(
@@ -288,6 +386,7 @@ def create_bean(body: CreateBeanBody) -> dict[str, Any]:
     if body.weight_g is not None and "remaining_g" not in body.model_fields_set:
         remaining = round(body.weight_g, 1)
     with _bean_transaction() as (store, conn):
+        _ensure_unique_xpod_xid(conn, meta.get("xpod_xid"))
         _set_baseline(conn, meta, remaining)
         bean = store.upsert_bean(**body.model_dump(include=_COLUMNS), metadata=meta)
         return {"bean": _normalize_bean(bean, _recipe_counts(conn)[bean["bean_id"]])}
@@ -310,8 +409,39 @@ def update_bean(bean_id: str, body: UpdateBeanBody) -> dict[str, Any]:
         bean = _get_bean(conn, bean_id)
         bean.update(body.model_dump(include=_COLUMNS, exclude_unset=True))
         meta = bean["metadata"]
-        meta.update(body.model_dump(include=_META_FIELDS, exclude_unset=True))
+        prev_xpod_xid = _meta_xpod_xid(meta)
+        meta.update(
+            body.model_dump(
+                include=_META_FIELDS - {"xpod_xid", "xpod_recipe"},
+                exclude_unset=True,
+            )
+        )
+        if "xpod_xid" in body.model_fields_set:
+            if body.xpod_xid is None:
+                meta.pop("xpod_xid", None)
+            else:
+                meta["xpod_xid"] = body.xpod_xid
+        if "xpod_recipe" in body.model_fields_set:
+            if body.xpod_recipe is None:
+                meta.pop("xpod_recipe", None)
+            else:
+                meta["xpod_recipe"] = body.xpod_recipe.model_dump(exclude_none=True)
+        new_xpod_xid = _meta_xpod_xid(meta)
+        if (
+            "xpod_xid" in body.model_fields_set
+            and "xpod_recipe" not in body.model_fields_set
+            and new_xpod_xid is not None
+            and new_xpod_xid != prev_xpod_xid
+        ):
+            existing_recipe = meta.get("xpod_recipe")
+            if isinstance(existing_recipe, dict):
+                raw_pods_xid = existing_recipe.get("pods_xid")
+                if isinstance(raw_pods_xid, str):
+                    norm_pods_xid = _clean_xpod_str(raw_pods_xid).upper()
+                    if norm_pods_xid and norm_pods_xid != new_xpod_xid:
+                        meta.pop("xpod_recipe", None)
         _normalize_pack(meta, body)
+        _ensure_unique_xpod_xid(conn, new_xpod_xid, exclude_bean_id=bean_id)
         if "remaining_g" in body.model_fields_set:
             remaining = None if body.remaining_g is None else round(body.remaining_g, 1)
             _set_baseline(conn, meta, remaining)
@@ -355,6 +485,8 @@ def consume_bean(bean_id: str, body: ConsumeBeanBody) -> dict[str, Any]:
     with _bean_transaction() as (_, conn):
         bean = _get_bean(conn, bean_id)
         meta = bean["metadata"]
+        if body.expected_xpod_xid is not None and body.expected_xpod_xid != _meta_xpod_xid(meta):
+            _raise_http(409, "conflict", "bean xpod_xid mismatch")
         untracked = meta.get("remaining_g") is None
         keys = list(meta.get("consumed_keys") or [])
         duplicate = not untracked and body.dedupe_key is not None and body.dedupe_key in keys
