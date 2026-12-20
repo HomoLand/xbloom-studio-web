@@ -213,7 +213,7 @@ stop_web_only() {
   local pid1="$1"
   if [[ "${pid1}" == *"xbloom-oci-supervisor"* ]]; then
     info "Quiescing web only via SIGUSR1 to PID 1 (bridge remains alive)..."
-    pct exec "${CTID}" -- kill -USR1 1
+    pct exec "${CTID}" -- sh -c 'kill -USR1 1'
   elif [[ "${pid1}" == *"systemd"* ]]; then
     info "Stopping xbloom-web.service only (xbloom-bridge.service remains alive)..."
     pct exec "${CTID}" -- systemctl stop xbloom-web.service
@@ -251,7 +251,7 @@ resume_web() {
   local pid1="$1"
   info "Resuming web after aborted pre-flight check..."
   if [[ "${pid1}" == *"xbloom-oci-supervisor"* ]]; then
-    pct exec "${CTID}" -- kill -HUP 1 || true
+    pct exec "${CTID}" -- sh -c 'kill -HUP 1' || true
   elif [[ "${pid1}" == *"systemd"* ]]; then
     pct exec "${CTID}" -- systemctl start xbloom-web.service || true
   fi
