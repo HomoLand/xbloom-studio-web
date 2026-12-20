@@ -66,9 +66,9 @@ describe("buildMcpConfigSnippets", () => {
     });
 
     const antigravity = JSON.parse(snippets.antigravity.code) as {
-      mcpServers: { "xbloom-studio": { serverUrl: string; headers: { Authorization: string } } };
+      mcpServers: { "xbloom-studio": { url: string; headers: { Authorization: string } } };
     };
-    assert.equal(antigravity.mcpServers["xbloom-studio"].serverUrl, "https://studio.example.com/api/mcp");
+    assert.equal(antigravity.mcpServers["xbloom-studio"].url, "https://studio.example.com/api/mcp");
     assert.equal(antigravity.mcpServers["xbloom-studio"].headers.Authorization, `Bearer ${MCP_TOKEN_PLACEHOLDER}`);
     assert.equal(snippets.antigravity.usesLiveToken, false);
 

@@ -211,16 +211,35 @@ class WebSecurityMiddleware(BaseHTTPMiddleware):
         ):
             raise session_invalid()
 
-        # Pairing opt-out must not allow a proxy client to mint its own session
-        # and then mint hardware credentials. Only direct bootstrap is exempt.
+        # Pairing opt-out must not allow a proxy client to mint its own pairing
+        # link. Only direct bootstrap or an authenticated session is allowed.
         direct = is_local_bootstrap_peer(host) and not request.state.web_via_trusted_proxy
-        if cfg.is_lan and (
-            (path.startswith("/api/auth/tokens") and (cfg.pairing_required or not direct))
-            or (path.rstrip("/") == "/api/auth/pairing/new" and not direct)
-        ):
+        if cfg.is_lan and path.rstrip("/") == "/api/auth/pairing/new" and not direct:
             session = self._require_session(request)
             self._require_csrf(request, session)
             request.state.web_session = session
+            return
+
+        if cfg.is_lan and path.startswith("/api/auth/tokens"):
+            sec_fetch_site = (_header(request, "sec-fetch-site") or "").strip().lower()
+            if sec_fetch_site in ("cross-site", "same-site"):
+                raise origin_denied("cross-origin token access rejected")
+            if cfg.pairing_required:
+                session = self._require_session(request)
+                self._require_csrf(request, session)
+                request.state.web_session = session
+                return
+            # Trusted private-LAN mode with pairing explicitly disabled:
+            # _apply_trusted_forwarding already enforced trusted proxy, HTTPS,
+            # exact X-Forwarded-Host, and private client IP. Keep CSRF enforced
+            # if a session cookie exists, and require an explicit verified
+            # same-origin Origin header on proxied mutations otherwise.
+            self._maybe_bind_session(request)
+            session = getattr(request.state, "web_session", None)
+            if session is not None:
+                self._require_csrf(request, session)
+            elif method in _MUTATING_METHODS and not direct and origin is None:
+                raise origin_denied("same-origin header required for token mutations")
             return
 
         # Loopback mode: no session gate; normal API usable without pairing.

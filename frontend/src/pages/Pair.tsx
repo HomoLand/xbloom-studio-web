@@ -7,7 +7,7 @@ import { useI18n } from "../i18n/I18nContext";
 
 export default function Pair() {
   const navigate = useNavigate();
-  const { refresh, markAuthenticated, status } = useAuth();
+  const { refresh, markAuthenticated, status, session, mode } = useAuth();
   const { t } = useI18n();
   const [token, setToken] = useState<string | null>(null);
   const [label, setLabel] = useState("");
@@ -36,11 +36,11 @@ export default function Pair() {
   }, []);
 
   useEffect(() => {
-    // Already-ready authenticated user: leave /pair (loopback and LAN).
-    if (status === "ready") {
+    // Only redirect away from /pair if already paired with a real session or in loopback mode.
+    if (status === "ready" && (session !== null || mode === "loopback")) {
       navigate("/", { replace: true });
     }
-  }, [status, navigate]);
+  }, [status, session, mode, navigate]);
 
   const canSubmit = useMemo(
     () => !!token && token.length >= 16 && !busy,

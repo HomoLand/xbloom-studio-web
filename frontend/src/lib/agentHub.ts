@@ -170,7 +170,7 @@ export function buildMcpConfigSnippets(opts: {
     {
       mcpServers: {
         [serverName]: {
-          serverUrl: url,
+          url,
           headers: {
             Authorization: authHeader,
           },

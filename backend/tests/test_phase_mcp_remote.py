@@ -187,24 +187,45 @@ def test_lan_browser_and_agent_auth_are_disjoint(monkeypatch, tmp_path, pairing)
     cfg = _lan_config(lan_pairing_required=pairing)
     with lan_client(monkeypatch, tmp_path, config=cfg) as (api, store, _, _):
         proxy = _proxy_headers()
+        same_origin = {**proxy, "Origin": cfg.public_origin, "Sec-Fetch-Site": "same-origin"}
         assert _rpc(api, headers=proxy, status=401) == "auth_required"
         assert api.get(MCP + "/info", headers=proxy).status_code == (401 if pairing else 200)
-        assert api.get(TOKENS, headers=proxy).status_code == 401
-        assert api.post(TOKENS, headers=proxy, json={"label": "no"}).status_code == 401
-        assert api.post(TOKENS + "/agt_any/revoke", headers=proxy).status_code == 401
         assert api.post("/api/auth/pairing/new", headers=proxy).status_code == 401
+        assert (
+            api.get(TOKENS, headers={**proxy, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+        )
+        assert (
+            api.get(TOKENS, headers={**proxy, "Sec-Fetch-Site": "same-site"}).status_code == 403
+        )
+        if pairing:
+            assert api.get(TOKENS, headers=proxy).status_code == 401
+            assert api.post(TOKENS, headers=same_origin, json={"label": "no"}).status_code == 401
+            assert api.post(TOKENS + "/agt_any/revoke", headers=same_origin).status_code == 401
+        else:
+            # Trusted private-LAN browser can manage tokens when pairing is explicitly disabled,
+            # while missing-Origin proxied mutations and cross-site requests stay blocked.
+            no_origin = {k: v for k, v in proxy.items() if k.lower() != "origin"}
+            assert api.get(TOKENS, headers=same_origin).json() == {"tokens": []}
+            assert api.post(TOKENS, headers=no_origin, json={"label": "no-origin"}).status_code == 403
+            lan_open = api.post(TOKENS, headers=same_origin, json={"label": "LAN-open"})
+            assert lan_open.status_code == 200
+            open_tid = lan_open.json()["record"]["token_id"]
+            assert api.post(f"{TOKENS}/{open_tid}/revoke", headers=no_origin).status_code == 403
+            assert api.post(f"{TOKENS}/{open_tid}/revoke", headers=same_origin).status_code == 200
         pairing_token = store.create_pairing(ttl_s=60, public_origin=cfg.public_origin).token
         paired = api.post("/api/auth/pair", headers=proxy, json={"token": pairing_token}).json()
-        csrf = {**proxy, "X-CSRF-Token": api.cookies[cfg.csrf_cookie_name]}
+        csrf = {**same_origin, "X-CSRF-Token": api.cookies[cfg.csrf_cookie_name]}
         assert _rpc(api, headers=csrf, status=401) == "auth_required"
         assert api.get(TOKENS, headers=proxy).status_code == 403
         assert api.post(TOKENS, headers=proxy, json={"label": "denied"}).status_code == 403
-        assert api.get(TOKENS, headers=csrf).json() == {"tokens": []}
+        assert len(api.get(TOKENS, headers=csrf).json()["tokens"]) == (0 if pairing else 1)
         data = api.post(TOKENS, headers=csrf, json={"label": "LAN"}).json()
         tid = data["record"]["token_id"]
         with closing(sqlite3.connect(store.db_path)) as conn:
             assert (
-                conn.execute("SELECT created_by_session_id FROM agent_tokens").fetchone()[0]
+                conn.execute(
+                    "SELECT created_by_session_id FROM agent_tokens WHERE token_id = ?", (tid,)
+                ).fetchone()[0]
                 == paired["session_id"]
             )
         bearer = {**proxy, **_bearer(data["token"])}
