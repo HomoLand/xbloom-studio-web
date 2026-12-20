@@ -56,6 +56,162 @@ export function daysSinceRoast(
   return diffDays;
 }
 
+export type FreshnessStage = "resting" | "peak" | "late" | "past" | "frozen";
+
+export type FreshnessWindow = {
+  /** First day of optimal peak flavor (inclusive, e.g. D+7). */
+  peakStartDay: number;
+  /** Last day of optimal peak flavor (inclusive, e.g. D+45). */
+  peakEndDay: number;
+  /** Last day of acceptable late flavor before staling (inclusive, e.g. D+75). */
+  tailEndDay: number;
+  /** True for nitrogen-flushed single-serve xPod capsules. */
+  isSealedPod: boolean;
+};
+
+export type BeanFreshness = {
+  ageDays: number;
+  stage: FreshnessStage;
+  window: FreshnessWindow;
+  daysUntilPeak: number | null;
+  daysLeftInPeak: number | null;
+  /** 0..100 progress inside resting or peak window. */
+  progressPct: number;
+};
+
+const DARK_ROAST_RE = /深烘|重烘|deep|dark|espresso/i;
+const MEDIUM_DARK_RE = /中深|medium[-\s]?dark/i;
+const MEDIUM_ROAST_RE = /中烘|medium/i;
+const LIGHT_ROAST_RE = /中浅|浅烘|极浅|light/i;
+const EXTENDED_REST_PROCESS_RE =
+  /厌氧|冷发酵|热冲击|双重|酒香|蜜处理|特殊处理|anaerobic|carbonic|ferment|thermal|honey/i;
+
+/**
+ * Resolve resting & peak-flavor day bounds from roast level, process, and capsule sealing.
+ */
+export function resolveFreshnessWindow(
+  bean: Pick<BeanRecord, "roast_level" | "process" | "xpod_xid" | "xpod_recipe">,
+): FreshnessWindow {
+  if (Boolean(bean.xpod_xid?.trim()) || bean.xpod_recipe != null) {
+    return {
+      peakStartDay: 7,
+      peakEndDay: 180,
+      tailEndDay: 270,
+      isSealedPod: true,
+    };
+  }
+  const rl = (bean.roast_level ?? "").trim();
+  const proc = (bean.process ?? "").trim();
+  if (rl) {
+    if (DARK_ROAST_RE.test(rl) && !MEDIUM_DARK_RE.test(rl)) {
+      return {
+        peakStartDay: 4,
+        peakEndDay: 25,
+        tailEndDay: 45,
+        isSealedPod: false,
+      };
+    }
+    if (
+      MEDIUM_DARK_RE.test(rl) ||
+      (MEDIUM_ROAST_RE.test(rl) && !LIGHT_ROAST_RE.test(rl))
+    ) {
+      return {
+        peakStartDay: 5,
+        peakEndDay: 35,
+        tailEndDay: 60,
+        isSealedPod: false,
+      };
+    }
+  }
+  if (proc && EXTENDED_REST_PROCESS_RE.test(proc)) {
+    return {
+      peakStartDay: 10,
+      peakEndDay: 55,
+      tailEndDay: 85,
+      isSealedPod: false,
+    };
+  }
+  return {
+    peakStartDay: 7,
+    peakEndDay: 45,
+    tailEndDay: 75,
+    isSealedPod: false,
+  };
+}
+
+/**
+ * Evaluate resting / peak-flavor status for an active bean with a valid roast_date.
+ * Returns null for finished beans or beans without a valid past/present roast_date.
+ */
+export function evaluateBeanFreshness(
+  bean: Pick<
+    BeanRecord,
+    "roast_date" | "roast_level" | "process" | "status" | "xpod_xid" | "xpod_recipe"
+  >,
+  now: Date = new Date(),
+): BeanFreshness | null {
+  if (bean.status === "finished") return null;
+  const ageDays = daysSinceRoast(bean.roast_date, now);
+  if (ageDays == null) return null;
+  const window = resolveFreshnessWindow(bean);
+
+  if (bean.status === "frozen") {
+    return {
+      ageDays,
+      stage: "frozen",
+      window,
+      daysUntilPeak: null,
+      daysLeftInPeak: null,
+      progressPct: 100,
+    };
+  }
+  if (ageDays < window.peakStartDay) {
+    return {
+      ageDays,
+      stage: "resting",
+      window,
+      daysUntilPeak: window.peakStartDay - ageDays,
+      daysLeftInPeak: null,
+      progressPct: Math.min(
+        96,
+        Math.max(4, Math.round((ageDays / Math.max(1, window.peakStartDay)) * 100)),
+      ),
+    };
+  }
+  if (ageDays <= window.peakEndDay) {
+    const span = Math.max(1, window.peakEndDay - window.peakStartDay);
+    return {
+      ageDays,
+      stage: "peak",
+      window,
+      daysUntilPeak: null,
+      daysLeftInPeak: window.peakEndDay - ageDays,
+      progressPct: Math.min(
+        100,
+        Math.max(4, Math.round(((ageDays - window.peakStartDay) / span) * 100)),
+      ),
+    };
+  }
+  if (ageDays <= window.tailEndDay) {
+    return {
+      ageDays,
+      stage: "late",
+      window,
+      daysUntilPeak: null,
+      daysLeftInPeak: null,
+      progressPct: 100,
+    };
+  }
+  return {
+    ageDays,
+    stage: "past",
+    window,
+    daysUntilPeak: null,
+    daysLeftInPeak: null,
+    progressPct: 100,
+  };
+}
+
 export function formatPackNumber(n: number): string {
   const rounded = Math.round(n * 10) / 10;
   const normalized = rounded === 0 ? 0 : rounded;

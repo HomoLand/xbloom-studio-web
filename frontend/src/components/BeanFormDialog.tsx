@@ -11,7 +11,9 @@ import {
 import { useI18n } from "../i18n/I18nContext";
 import {
   beanPackCounts,
+  evaluateBeanFreshness,
   formatPackNumber,
+  resolveFreshnessWindow,
 } from "../lib/beanDomain";
 import { normalizeWireXpodXid } from "../lib/nfcXpod";
 import {
@@ -585,6 +587,39 @@ export function BeanFormDialog({
               onChange={(e) => setField("roast_date", e.target.value)}
               disabled={busy}
             />
+            {form.roast_date ? (() => {
+              const draftBean = {
+                roast_date: form.roast_date,
+                roast_level: form.roast_level || null,
+                process: form.process || null,
+                status: form.status,
+                xpod_xid: bean?.xpod_xid ?? preset?.xpod_xid ?? null,
+                xpod_recipe: bean?.xpod_recipe ?? preset?.xpod_recipe ?? null,
+              };
+              const f = evaluateBeanFreshness(draftBean);
+              const w = f?.window ?? resolveFreshnessWindow(draftBean);
+              const stageLabel = f
+                ? f.stage === "resting"
+                  ? t("beans.freshRestingBadge")
+                  : f.stage === "peak"
+                    ? t("beans.freshPeakBadge")
+                    : f.stage === "frozen"
+                      ? t("beans.freshFrozenBadge")
+                      : f.stage === "late"
+                        ? w.isSealedPod
+                          ? t("beans.freshLatePodBadge")
+                          : t("beans.freshLateBadge")
+                        : t("beans.freshPastBadge")
+                : null;
+              return stageLabel ? (
+                <p className="mt-1 text-[11px] text-ink-muted">
+                  {t("beans.freshFormPreview")
+                    .replace("{start}", String(w.peakStartDay))
+                    .replace("{end}", String(w.peakEndDay))
+                    .replace("{status}", stageLabel)}
+                </p>
+              ) : null;
+            })() : null}
           </Field>
         </div>
 

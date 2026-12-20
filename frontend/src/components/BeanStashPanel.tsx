@@ -8,7 +8,9 @@ import {
   daysSinceRoast,
   defaultBeanQuickDose,
   estimatedCups,
+  evaluateBeanFreshness,
   formatPackNumber,
+  type BeanFreshness,
 } from "../lib/beanDomain";
 import { xpodRecipeToCoffeeContent } from "../lib/nfcXpod";
 import {
@@ -268,6 +270,7 @@ export function BeanStashPanel({
             const linked = beanIndex.recipesByBeanId.get(bean.bean_id) ?? [];
             const quickDose = defaultBeanQuickDose(linked);
             const ageDays = daysSinceRoast(bean.roast_date);
+            const freshness = evaluateBeanFreshness(bean);
             const packCounts = beanPackCounts(bean);
             const hasRemaining = bean.remaining_g != null;
             const hasTotal = bean.weight_g != null && bean.weight_g > 0;
@@ -319,8 +322,17 @@ export function BeanStashPanel({
                       </StatusPill>
                     ) : null}
                     {ageDays != null ? (
-                      <StatusPill tone="amber">
+                      <StatusPill
+                        tone={
+                          freshness
+                            ? freshnessPillTone(freshness)
+                            : "neutral"
+                        }
+                      >
                         {t("beans.ageDays").replace("{d}", String(ageDays))}
+                        {freshness
+                          ? ` · ${freshnessBadgeLabel(freshness, t)}`
+                          : ""}
                       </StatusPill>
                     ) : null}
                     <StatusPill tone={statusTone(bean.status)}>
@@ -340,6 +352,43 @@ export function BeanStashPanel({
                       <p className="line-clamp-2 text-ink-faint">
                         {bean.flavor_notes.trim()}
                       </p>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {freshness ? (
+                  <div
+                    className="space-y-1.5"
+                    data-testid={`bean-freshness-${freshness.stage}`}
+                  >
+                    <p
+                      className={cx(
+                        "text-[11px] leading-snug",
+                        freshness.stage === "peak"
+                          ? "text-accent-green"
+                          : freshness.stage === "resting" ||
+                              freshness.stage === "frozen"
+                            ? "text-accent-blue"
+                            : freshness.stage === "late"
+                              ? "text-accent-amber"
+                              : "text-ink-faint",
+                      )}
+                    >
+                      {freshnessHintText(freshness, t)}
+                    </p>
+                    {freshness.stage === "resting" ||
+                    freshness.stage === "peak" ? (
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-surface-2">
+                        <div
+                          className={cx(
+                            "h-full rounded-full transition-[width]",
+                            freshness.stage === "peak"
+                              ? "bg-accent-green"
+                              : "bg-accent-blue",
+                          )}
+                          style={{ width: `${freshness.progressPct}%` }}
+                        />
+                      </div>
                     ) : null}
                   </div>
                 ) : null}
@@ -686,4 +735,79 @@ export function BeanStashPanel({
       />
     </div>
   );
+}
+
+type TFunc = ReturnType<typeof useI18n>["t"];
+
+function freshnessPillTone(
+  f: BeanFreshness,
+): "green" | "blue" | "amber" | "neutral" {
+  switch (f.stage) {
+    case "peak":
+      return "green";
+    case "resting":
+    case "frozen":
+      return "blue";
+    case "late":
+      return "amber";
+    case "past":
+      return "neutral";
+  }
+}
+
+function freshnessBadgeLabel(f: BeanFreshness, t: TFunc): string {
+  switch (f.stage) {
+    case "resting":
+      return t("beans.freshRestingBadge");
+    case "peak":
+      return t("beans.freshPeakBadge");
+    case "late":
+      return f.window.isSealedPod
+        ? t("beans.freshLatePodBadge")
+        : t("beans.freshLateBadge");
+    case "past":
+      return t("beans.freshPastBadge");
+    case "frozen":
+      return t("beans.freshFrozenBadge");
+  }
+}
+
+function freshnessHintText(f: BeanFreshness, t: TFunc): string {
+  const start = String(f.window.peakStartDay);
+  const end = String(f.window.peakEndDay);
+  switch (f.stage) {
+    case "resting":
+      return t("beans.freshRestingHint")
+        .replace("{d}", String(f.daysUntilPeak ?? 1))
+        .replace("{start}", start)
+        .replace("{end}", end);
+    case "peak":
+      if (f.daysLeftInPeak === 0) {
+        return t("beans.freshPeakLastDay")
+          .replace("{start}", start)
+          .replace("{end}", end);
+      }
+      return (
+        f.window.isSealedPod
+          ? t("beans.freshPeakPodHint")
+          : t("beans.freshPeakHint")
+      )
+        .replace("{start}", start)
+        .replace("{end}", end)
+        .replace("{left}", String(f.daysLeftInPeak ?? 1));
+    case "late":
+      return (
+        f.window.isSealedPod
+          ? t("beans.freshLatePodHint")
+          : t("beans.freshLateHint")
+      )
+        .replace("{start}", start)
+        .replace("{end}", end);
+    case "past":
+      return t("beans.freshPastHint")
+        .replace("{start}", start)
+        .replace("{end}", end);
+    case "frozen":
+      return t("beans.freshFrozenHint");
+  }
 }

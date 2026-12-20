@@ -7,10 +7,12 @@ import {
   daysSinceRoast,
   defaultBeanQuickDose,
   estimatedCups,
+  evaluateBeanFreshness,
   formatPackNumber,
   isBeanAvailable,
   isPackTrackedBean,
   recipeBeanId,
+  resolveFreshnessWindow,
 } from "./beanDomain.ts";
 import {
   defaultCoffeeRecipe,
@@ -78,6 +80,75 @@ test("daysSinceRoast validates strict YYYY-MM-DD against local calendar date", (
   assert.equal(daysSinceRoast("2026-12-10T00:00:00Z", now), null);
   assert.equal(daysSinceRoast("", now), null);
   assert.equal(daysSinceRoast(null, now), null);
+});
+
+test("resolveFreshnessWindow and evaluateBeanFreshness classify roast, process, xPod, and frozen accurately", () => {
+  const now = new Date(2026, 11, 21, 9, 0, 0); // 2026-12-21 local
+
+  // Light washed resting (D+3 < 7)
+  const resting = evaluateBeanFreshness(
+    { roast_date: "2026-12-18", roast_level: "浅烘", process: "水洗", status: "in_stock" },
+    now,
+  );
+  assert.ok(resting);
+  assert.equal(resting.stage, "resting");
+  assert.equal(resting.daysUntilPeak, 4);
+  assert.equal(resting.window.peakStartDay, 7);
+  assert.equal(resting.window.peakEndDay, 45);
+
+  // Light washed peak (治光师 2026-12-11 -> D+10)
+  const peak = evaluateBeanFreshness(
+    { roast_date: "2026-12-11", roast_level: "浅烘", process: "水洗", status: "in_stock" },
+    now,
+  );
+  assert.ok(peak);
+  assert.equal(peak.stage, "peak");
+  assert.equal(peak.ageDays, 10);
+  assert.equal(peak.daysLeftInPeak, 35);
+
+  // Cold-fermented natural light roast uses extended D+10..55 window (NIO 2026-06-14 -> past)
+  const nioWin = resolveFreshnessWindow({ roast_level: "浅烘", process: "冷发酵日晒" });
+  assert.equal(nioWin.peakStartDay, 10);
+  assert.equal(nioWin.peakEndDay, 55);
+  const nio = evaluateBeanFreshness(
+    { roast_date: "2026-06-14", roast_level: "浅烘", process: "冷发酵日晒", status: "in_stock" },
+    now,
+  );
+  assert.equal(nio?.stage, "past");
+
+  // Medium & Dark roasts shorten resting and peak windows
+  const med = resolveFreshnessWindow({ roast_level: "中烘", process: "水洗" });
+  assert.deepEqual([med.peakStartDay, med.peakEndDay], [5, 35]);
+  const dark = resolveFreshnessWindow({ roast_level: "深烘", process: "水洗" });
+  assert.deepEqual([dark.peakStartDay, dark.peakEndDay], [4, 25]);
+  const lightMed = resolveFreshnessWindow({ roast_level: "中浅烘", process: "日晒" });
+  assert.deepEqual([lightMed.peakStartDay, lightMed.peakEndDay], [7, 45]);
+
+  // Nitrogen-flushed xPod (小满 2026-04-28 -> D+237 -> sealed late window 181..270)
+  const xpod = evaluateBeanFreshness(
+    { roast_date: "2026-04-28", roast_level: "中浅烘", process: "日晒", status: "in_stock", xpod_xid: "XMC006" },
+    now,
+  );
+  assert.ok(xpod);
+  assert.equal(xpod.window.isSealedPod, true);
+  assert.equal(xpod.stage, "late");
+
+  // Frozen bean locks flavor instead of marking past
+  const frozen = evaluateBeanFreshness(
+    { roast_date: "2026-05-01", roast_level: "浅烘", status: "frozen" },
+    now,
+  );
+  assert.equal(frozen?.stage, "frozen");
+
+  // Finished or missing roast_date -> null
+  assert.equal(
+    evaluateBeanFreshness({ roast_date: "2026-12-10", status: "finished" }, now),
+    null,
+  );
+  assert.equal(
+    evaluateBeanFreshness({ roast_date: null, status: "in_stock" }, now),
+    null,
+  );
 });
 
 test("estimatedCups floors remaining / dose and handles nulls/invalid doses", () => {
