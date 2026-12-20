@@ -534,7 +534,8 @@ out.extend(snapshot_tail)
 dst.write_text("\n".join(out) + "\n", encoding="utf-8")
 PY
 
-  cp -a "${tmp_conf}" "${CT_CONF}"
+  # /etc/pve is pmxcfs (FUSE) which rejects fchmod from cp -a; stream contents in place.
+  cat "${tmp_conf}" >"${CT_CONF}"
   info "Updated ${CT_CONF}: rootfs -> ${new_vol_id} (mp1/mp2 and /mnt/host-dbus preserved)."
 }
 
@@ -781,7 +782,7 @@ do_rollback() {
   local failed_conf="${BACKUP_DIR}/lxc-${CTID}-before-rollback-${TIMESTAMP}.conf"
   mkdir -p "${BACKUP_DIR}"
   cp -a "${CT_CONF}" "${failed_conf}"
-  cp -a "${ROLLBACK_CONF}" "${CT_CONF}"
+  cat "${ROLLBACK_CONF}" >"${CT_CONF}"
   info "Restored ${ROLLBACK_CONF} -> ${CT_CONF} (saved previous conf at ${failed_conf})."
   info "NOTE: If the failed release migrated SQLite schema, restore state.db / web_auth.sqlite3 from backup before starting."
 
