@@ -221,8 +221,7 @@ stop_web_only() {
     fail "unrecognized PID 1 '${pid1}'; refusing unsafe web stop"
   fi
 
-  local i
-  for i in $(seq 1 20); do
+  for _ in $(seq 1 20); do
     if pct exec "${CTID}" -- /opt/xbloom-studio/venv/bin/python - <<'PY'
 import pathlib
 import sys
